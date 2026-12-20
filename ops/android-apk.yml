@@ -1,0 +1,73 @@
+name: Build T-Log Android Debug APK
+
+# Copy this file to .github/workflows/android-apk.yml in the TRAVEL-LOG repository
+# (GitHub web UI: Add file -> Create new file -> name it .github/workflows/android-apk.yml,
+#  paste this content, then Commit changes). After that, run it from the Actions tab:
+# Actions -> "Build T-Log Android Debug APK" -> Run workflow -> main -> Run workflow,
+# then download the artifact "T-Log-debug.apk" (unzip -> T-Log-debug.apk) and install it on the phone.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-apk:
+    name: Build T-Log-debug.apk
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Set up JDK 17 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+          cache: gradle
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build web bundle for Capacitor (relative base './')
+        run: npm run build
+        env:
+          CAPACITOR_BUILD: '1'
+
+      - name: Sync Capacitor Android project
+        run: npx cap sync android
+
+      - name: Make Gradle wrapper executable
+        run: chmod +x android/gradlew
+
+      - name: Build debug APK
+        working-directory: android
+        run: ./gradlew assembleDebug --no-daemon --console=plain
+
+      - name: Stage APK as T-Log-debug.apk
+        run: |
+          mkdir -p build-artifacts
+          cp android/app/build/outputs/apk/debug/app-debug.apk build-artifacts/T-Log-debug.apk
+          ls -lh build-artifacts/T-Log-debug.apk
+
+      - name: Upload T-Log-debug.apk artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: T-Log-debug.apk
+          path: build-artifacts/T-Log-debug.apk
+          if-no-files-found: error
+          retention-days: 30

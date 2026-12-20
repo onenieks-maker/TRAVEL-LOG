@@ -1,0 +1,44 @@
+// Top-level build file where you can add configuration options common to all sub-projects/modules.
+
+buildscript {
+    
+    repositories {
+        google()
+        mavenCentral()
+    }
+    dependencies {
+        classpath 'com.android.tools.build:gradle:8.7.2'
+        classpath 'com.google.gms:google-services:4.4.2'
+
+        // NOTE: Do not place your application dependencies here; they belong
+        // in the individual module build.gradle files
+    }
+}
+
+apply from: "variables.gradle"
+
+allprojects {
+    repositories {
+        google()
+        mavenCentral()
+    }
+}
+
+// The Capacitor 7 Android template declares Java 21 source/target compatibility
+// (app/capacitor.build.gradle, capacitor-cordova-android-plugins/build.gradle and
+// @capacitor/android are generated with VERSION_21). T-Log's CI builds with Temurin 17 (JDK 17),
+// which AGP 8.7 supports, and Capacitor's Java sources use no language features beyond Java 17.
+// Pin every Android module's compile task to Java 17 once all projects are evaluated, so this
+// also wins over the generated VERSION_21 compileOptions.
+gradle.projectsEvaluated {
+    allprojects {
+        tasks.withType(JavaCompile).configureEach {
+            sourceCompatibility = JavaVersion.VERSION_17
+            targetCompatibility = JavaVersion.VERSION_17
+        }
+    }
+}
+
+task clean(type: Delete) {
+    delete rootProject.buildDir
+}

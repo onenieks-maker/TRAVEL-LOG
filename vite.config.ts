@@ -1,9 +1,12 @@
 import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
 
-// GitHub Pages project site: https://onenieks-maker.github.io/TRAVEL-LOG/
+// Web (GitHub Pages project site): https://onenieks-maker.github.io/TRAVEL-LOG/ -> base '/TRAVEL-LOG/'
+// Android (Capacitor, CAPACITOR_BUILD=1): WebView loads the bundle from a local origin -> relative base './'
+const isCapacitorBuild = process.env.CAPACITOR_BUILD === '1';
+
 export default defineConfig({
-  base: '/TRAVEL-LOG/',
+  base: isCapacitorBuild ? './' : '/TRAVEL-LOG/',
   plugins: [react()],
   build: {
     target: 'es2020',
