@@ -22,6 +22,7 @@ export default function ImportPage() {
   const navigate = useNavigate();
   const toast = useToast();
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const sourceInputRef = useRef<HTMLInputElement | null>(null);
 
   const [phase, setPhase] = useState<Phase>('idle');
   const [items, setItems] = useState<PendingPhoto[]>([]);
@@ -68,12 +69,20 @@ export default function ImportPage() {
 
   const handleFiles = async (fileList: FileList | File[] | null) => {
     if (!fileList) return;
-    const files = Array.from(fileList).filter(
+    const allFiles = Array.from(fileList);
+    const files = allFiles.filter(
       (f) => /^image\//i.test(f.type) || /\.(heic|heif|jpe?g|png|webp|gif|bmp|tiff?)$/i.test(f.name),
     );
+    const excluded = allFiles.length - files.length;
     if (!files.length) {
-      toast('지원되는 이미지 파일(JPG·PNG·HEIC 등)을 선택해 주세요', 'error');
+      toast(
+        excluded > 0 ? `이미지 파일이 없어 가져올 수 없습니다 (${excluded}개 파일 제외)` : '지원되는 이미지 파일(JPG·PNG·HEIC 등)을 선택해 주세요',
+        'error',
+      );
       return;
+    }
+    if (excluded > 0) {
+      toast(`이미지 파일만 가져옵니다 — 이미지가 아닌 ${excluded}개 파일은 제외했습니다`, 'info');
     }
     setPhase('analyzing');
     setItems([]);
@@ -209,6 +218,7 @@ export default function ImportPage() {
     setProgress({ done: 0, total: 0, label: '' });
     setQuotaWarn('');
     if (inputRef.current) inputRef.current.value = '';
+    if (sourceInputRef.current) sourceInputRef.current.value = '';
   };
 
   const applyManual = () => {
@@ -353,6 +363,7 @@ export default function ImportPage() {
     setPhase('done');
     setItems([]); // release preview memory
     if (inputRef.current) inputRef.current.value = '';
+    if (sourceInputRef.current) sourceInputRef.current.value = '';
     toast(`${added}장의 사진을 저장했습니다`, 'success');
   };
 
@@ -366,7 +377,7 @@ export default function ImportPage() {
           <h1 className="display">
             사진 가져오기 <em>photo engine</em>
           </h1>
-          <p className="page-sub">휴대폰 갤러리에서 사진을 여러 장 선택하세요. EXIF 촬영 날짜와 GPS 좌표를 읽어 위치·국가를 추정하고, 중복 사진은 자동으로 걸러 냅니다.</p>
+          <p className="page-sub">휴대폰 갤러리에서 사진을 여러 장 선택하세요. EXIF 촬영 날짜와 GPS 좌표를 읽어 위치·국가를 추정하고, 중복 사진은 자동으로 걸러 냅니다. 갤러리 선택기에서 위치 정보가 빠진다면 ‘📁 원본 파일로 선택 (위치 보존)’을 사용하세요.</p>
         </div>
       </div>
 
@@ -394,10 +405,24 @@ export default function ImportPage() {
             </div>
             <div className="dz-title">사진을 선택하거나 여기로 끌어다 놓으세요</div>
             <div className="dz-sub">JPG · PNG · HEIC/HEIF 지원 · 여러 장 동시 선택 · 최대 1,000장 이상 대량 가져오기 최적화</div>
-            <div className="mt-16">
+            <div className="mt-16 dz-actions">
               <span className="btn btn-primary btn-lg">
                 <Icon name="image" /> 사진 선택
               </span>
+              <button
+                type="button"
+                className="btn btn-white btn-lg dz-source-btn"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  sourceInputRef.current?.click();
+                }}
+                data-testid="source-file-btn"
+              >
+                📁 원본 파일로 선택 (위치 보존)
+              </button>
+            </div>
+            <div className="dz-hint" data-testid="source-file-hint">
+              안드로이드 갤러리 선택기에서 위치가 빠질 때 사용하세요
             </div>
           </div>
           <input
@@ -411,6 +436,18 @@ export default function ImportPage() {
               e.target.value = '';
             }}
             data-testid="file-input"
+          />
+          <input
+            ref={sourceInputRef}
+            type="file"
+            multiple
+            accept="*/*"
+            style={{ display: 'none' }}
+            onChange={(e) => {
+              handleFiles(e.target.files);
+              e.target.value = '';
+            }}
+            data-testid="source-file-input"
           />
           <div className="grid-3 mt-24">
             <div className="card card-pad-sm">
