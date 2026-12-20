@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="ko">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>T-Log — Every Journey Becomes a Story</title>
+    <script>
+      // SPA fallback for GitHub Pages project site: /TRAVEL-LOG/<path> → /TRAVEL-LOG/#/<path>
+      (function () {
+        var l = window.location;
+        var base = '/TRAVEL-LOG/';
+        var rest = l.pathname.indexOf(base) === 0 ? l.pathname.slice(base.length) : '';
+        rest = rest.replace(/^\/+/, '');
+        if (rest === 'index.html') rest = '';
+        l.replace(l.protocol + '//' + l.host + base + l.search + (rest ? '#/' + rest : '') + l.hash);
+      })();
+    </script>
+  </head>
+  <body>
+    <noscript>T-Log을 열려면 JavaScript를 켜 주세요.</noscript>
+  </body>
+</html>
