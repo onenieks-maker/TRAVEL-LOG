@@ -37,8 +37,8 @@
   --radius-sm: 14px;
   --radius-xs: 10px;
 
-  --serif: 'Playfair Display', 'Cormorant Garamond', 'Noto Sans KR', Georgia, serif;
-  --sans: 'Noto Sans KR', system-ui, -apple-system, 'Segoe UI', 'Apple SD Gothic Neo', sans-serif;
+  --serif: 'Playfair Display', 'Cormorant Garamond', 'Apple SD Gothic Neo', 'Noto Sans KR', 'Malgun Gothic', Georgia, serif;
+  --sans: 'Pretendard', 'Apple SD Gothic Neo', 'Noto Sans KR', 'Malgun Gothic', Roboto, system-ui, -apple-system, 'Segoe UI', sans-serif;
 
   --sidebar-w: 256px;
 }

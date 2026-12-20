@@ -27,7 +27,7 @@
 | 지역 추정 | `i18n-iso-countries` 한국어 국가명 + 번들 도시 목록(약 380곳) — 좌표→국가/도시 오프라인 추정 |
 | 백업 | JSON / JSZip ZIP(사진 원본 Blob + 썸네일 + `backup.json` 매니페스트) |
 | 차트 | 자체 SVG/CSS 차트 (도넛·바) |
-| 폰트 | `@fontsource` 번들 (Playfair Display · Cormorant Garamond · Noto Sans KR) — 외부 폰트 요청 없음 |
+| 폰트 | `@fontsource` 번들 (Playfair Display · Cormorant Garamond, 라틴 세리프) + 한글은 기기 시스템 폰트(Apple SD Gothic Neo · Noto Sans KR · Malgun Gothic) — 외부 폰트 요청 없음 |
 | 배포 | GitHub Actions → GitHub Pages |
 
 ## 3. 화면 및 기능
