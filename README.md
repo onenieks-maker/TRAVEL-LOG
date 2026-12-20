@@ -63,9 +63,10 @@ npm run preview    # http://localhost:4173/TRAVEL-LOG/
 
 ## 5. GitHub Pages 배포
 
-- `main` 브랜치에 푸시하면 `.github/workflows/deploy.yml`이 `npm ci && npm run build` 후 GitHub Pages로 배포합니다.
-- 저장소 Settings → Pages → Source가 **GitHub Actions**로 설정되어 있어야 합니다.
-- 배포 주소: `https://onenieks-maker.github.io/TRAVEL-LOG/`
+- 배포 주소: **https://onenieks-maker.github.io/TRAVEL-LOG/**
+- `main` = 소스 코드, `gh-pages` = 빌드 산출물(`dist/`) 브랜치. 저장소 Settings → Pages → Source는 **Deploy from a branch → gh-pages / (root)**.
+- 빌드·배포: `npm run build` 후 `dist/`를 `gh-pages` 브랜치에 푸시하면 GitHub Pages가 자동으로 게시합니다.
+- GitHub Actions로 배포하려면 `ops/github-actions-deploy.example.yml`을 `.github/workflows/deploy.yml`로 복사해 사용하세요(`workflows` 쓰기 권한이 있는 계정/토큰 필요).
 
 ## 6. AI 서버리스 프록시 (선택)
 

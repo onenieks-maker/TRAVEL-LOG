@@ -5,3 +5,6 @@ dist-ssr
 .DS_Store
 qa
 prd
+
+# GitHub App token cannot push workflow files; example kept in ops/
+.github/workflows/
