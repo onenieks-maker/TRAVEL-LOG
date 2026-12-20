@@ -7,15 +7,8 @@ export default defineConfig({
   plugins: [react()],
   build: {
     target: 'es2020',
-    chunkSizeWarningLimit: 1200,
-    rollupOptions: {
-      output: {
-        manualChunks: {
-          leaflet: ['leaflet'],
-          zip: ['jszip'],
-          exif: ['exifr'],
-        },
-      },
-    },
+    // Keep the initial app in a single JS request (fewer parallel asset fetches on GitHub Pages CDN);
+    // heic2any stays a lazy dynamic chunk loaded only for HEIC files.
+    chunkSizeWarningLimit: 1500,
   },
 });
