@@ -1,5 +1,6 @@
 import { useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
+import JSZip from 'jszip';
 import { useArchive } from '../db/hooks';
 import { db, uid } from '../db/db';
 import type { PendingPhoto, Photo } from '../types';
@@ -17,17 +18,77 @@ type FilterTab = 'all' | 'exif' | 'noexif' | 'dup';
 
 const PAGE = 48;
 
+// Direct picks accept any image the browser reports plus common photo extensions.
+const DIRECT_IMAGE_EXT = /\.(heic|heif|jpe?g|png|webp|gif|bmp|tiff?)$/i;
+// Inside a photo .zip only these photo formats are extracted.
+const ZIP_IMAGE_EXT = /\.(jpe?g|png|heic|heif|webp)$/i;
+
+function isDirectImageFile(f: File): boolean {
+  return /^image\//i.test(f.type) || DIRECT_IMAGE_EXT.test(f.name);
+}
+
+function mimeFromName(name: string): string {
+  const n = name.toLowerCase();
+  if (n.endsWith('.jpg') || n.endsWith('.jpeg')) return 'image/jpeg';
+  if (n.endsWith('.png')) return 'image/png';
+  if (n.endsWith('.webp')) return 'image/webp';
+  if (n.endsWith('.heic')) return 'image/heic';
+  if (n.endsWith('.heif')) return 'image/heif';
+  if (n.endsWith('.gif')) return 'image/gif';
+  if (n.endsWith('.bmp')) return 'image/bmp';
+  if (n.endsWith('.tif') || n.endsWith('.tiff')) return 'image/tiff';
+  return 'application/octet-stream';
+}
+
+function isZipLike(f: File): boolean {
+  return /\.zip$/i.test(f.name) || /^application\/(x-)?zip(-compressed)?$/i.test(f.type);
+}
+
+async function looksLikeZip(f: File): Promise<boolean> {
+  if (f.size < 4) return false;
+  try {
+    const head = new Uint8Array(await f.slice(0, 4).arrayBuffer());
+    return head[0] === 0x50 && head[1] === 0x4b && (head[2] === 0x03 || head[2] === 0x05 || head[2] === 0x07);
+  } catch {
+    return false;
+  }
+}
+
+function isZipSystemOrHidden(path: string): boolean {
+  const segs = path.split('/');
+  return segs.some((s) => s.startsWith('.') || s === '__MACOSX') || /(^|\/)Thumbs\.db$/i.test(path);
+}
+
+function isZipImageEntry(path: string): boolean {
+  if (!path || path.endsWith('/')) return false;
+  if (isZipSystemOrHidden(path)) return false;
+  const base = path.split('/').pop() || '';
+  if (base.startsWith('._')) return false;
+  return ZIP_IMAGE_EXT.test(base);
+}
+
+/** Re-mark in-batch duplicates after the user removes a card from the pending list. */
+function recomputeBatchDuplicates(list: PendingPhoto[]): PendingPhoto[] {
+  const seen = new Set<string>();
+  return list.map((it) => {
+    if (it.error) return it;
+    const dup = seen.has(it.hash);
+    if (!dup) seen.add(it.hash);
+    if (it.duplicateInBatch === dup) return it;
+    return { ...it, duplicateInBatch: dup };
+  });
+}
+
 export default function ImportPage() {
   const { trips } = useArchive();
   const navigate = useNavigate();
   const toast = useToast();
   const inputRef = useRef<HTMLInputElement | null>(null);
-  const sourceInputRef = useRef<HTMLInputElement | null>(null);
 
   const [phase, setPhase] = useState<Phase>('idle');
   const [items, setItems] = useState<PendingPhoto[]>([]);
   const [totalFiles, setTotalFiles] = useState(0);
-  const [progress, setProgress] = useState({ done: 0, total: 0, label: '' });
+  const [progress, setProgress] = useState({ done: 0, total: 0, label: '', sub: '' });
   const [dupMode, setDupMode] = useState<'skip' | 'include'>('skip');
   const [filterTab, setFilterTab] = useState<FilterTab>('all');
   const [visible, setVisible] = useState(PAGE);
@@ -70,28 +131,120 @@ export default function ImportPage() {
   const handleFiles = async (fileList: FileList | File[] | null) => {
     if (!fileList) return;
     const allFiles = Array.from(fileList);
-    const files = allFiles.filter(
-      (f) => /^image\//i.test(f.type) || /\.(heic|heif|jpe?g|png|webp|gif|bmp|tiff?)$/i.test(f.name),
-    );
-    const excluded = allFiles.length - files.length;
-    if (!files.length) {
-      toast(
-        excluded > 0 ? `이미지 파일이 없어 가져올 수 없습니다 (${excluded}개 파일 제외)` : '지원되는 이미지 파일(JPG·PNG·HEIC 등)을 선택해 주세요',
-        'error',
-      );
-      return;
-    }
-    if (excluded > 0) {
-      toast(`이미지 파일만 가져옵니다 — 이미지가 아닌 ${excluded}개 파일은 제외했습니다`, 'info');
-    }
+    if (!allFiles.length) return;
+
     setPhase('analyzing');
     setItems([]);
     setImportResult(null);
     setQuotaWarn('');
     setFilterTab('all');
     setVisible(PAGE);
+    setTotalFiles(0);
+    setProgress({ done: 0, total: 100, label: '파일을 확인하는 중…', sub: '사진과 ZIP 파일을 구분하고 있습니다' });
+
+    const directImages: File[] = [];
+    const zipFiles: File[] = [];
+    let excluded = 0;
+    for (const f of allFiles) {
+      if (isDirectImageFile(f)) directImages.push(f);
+      else if (isZipLike(f) || (await looksLikeZip(f))) zipFiles.push(f);
+      else excluded++;
+    }
+
+    // ---- Expand .zip files: pull out original image bytes and tag T-Log backup ZIPs ----
+    const files: File[] = [...directImages];
+    let zipImageCount = 0;
+    let zipInnerSkipped = 0;
+    let backupZips = 0;
+    let badZips = 0;
+    let noImageZips = 0;
+    let firstBackupName = '';
+
+    for (let zi = 0; zi < zipFiles.length; zi++) {
+      const zf = zipFiles[zi];
+      setProgress({
+        done: Math.round((zi / zipFiles.length) * 100),
+        total: 100,
+        label: `📦 ZIP 압축 해제 중… (${zi + 1}/${zipFiles.length}) ${zf.name}`,
+        sub: `ZIP에서 이미지 ${zipImageCount}장을 찾았습니다`,
+      });
+      await new Promise((r) => setTimeout(r, 0));
+      try {
+        const zip = await JSZip.loadAsync(zf);
+        // A T-Log backup ZIP carries backup.json with format 'tlog-backup' — not a photo ZIP.
+        const manifestEntry = zip.file('backup.json');
+        if (manifestEntry) {
+          let isBackup = false;
+          try {
+            const raw = JSON.parse(await manifestEntry.async('string')) as { format?: string };
+            if (raw && raw.format === 'tlog-backup') isBackup = true;
+          } catch {
+            /* backup.json이 T-Log 매니페스트가 아니면 일반 사진 ZIP으로 처리 */
+          }
+          if (isBackup) {
+            backupZips++;
+            if (!firstBackupName) firstBackupName = zf.name;
+            continue;
+          }
+        }
+        const entries = Object.values(zip.files).filter((e) => !e.dir);
+        const imgEntries = entries.filter((e) => isZipImageEntry(e.name));
+        for (const e of entries) {
+          if (isZipImageEntry(e.name)) continue;
+          if (!isZipSystemOrHidden(e.name)) zipInnerSkipped++;
+        }
+        if (!imgEntries.length) {
+          noImageZips++;
+          continue;
+        }
+        imgEntries.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' }));
+        for (let k = 0; k < imgEntries.length; k++) {
+          const entry = imgEntries[k];
+          try {
+            // 원본 바이트 그대로 추출 — EXIF(GPS·촬영일)가 손상되지 않습니다
+            const bytes = await entry.async('uint8array');
+            const base = (entry.name.split('/').pop() || entry.name).trim();
+            files.push(new File([bytes], base, { type: mimeFromName(base), lastModified: zf.lastModified || Date.now() }));
+            zipImageCount++;
+          } catch {
+            zipInnerSkipped++;
+          }
+          if (imgEntries.length > 25 ? k % 4 === 0 || k === imgEntries.length - 1 : true) {
+            setProgress({
+              done: Math.round(((zi + (k + 1) / imgEntries.length) / zipFiles.length) * 100),
+              total: 100,
+              label: `📦 ZIP 압축 해제 중… (${zi + 1}/${zipFiles.length}) ${zf.name}`,
+              sub: `ZIP에서 이미지 ${zipImageCount}장을 찾았습니다`,
+            });
+            await new Promise((r) => setTimeout(r, 0));
+          }
+        }
+      } catch {
+        badZips++;
+      }
+    }
+
+    if (!files.length) {
+      if (noImageZips > 0) toast(`ZIP 안에 가져올 이미지 파일(.jpg/.png/.heic/.heif/.webp)이 없습니다${noImageZips > 1 ? ` (${noImageZips}개 ZIP)` : ''}`, 'error');
+      if (backupZips > 0) toast(`T-Log 백업 ZIP${backupZips > 1 ? ` ${backupZips}개` : ''}은 BACKUP & RESTORE에서 복원하세요${firstBackupName && backupZips === 1 ? ` (${firstBackupName})` : ''}`, 'info');
+      if (badZips > 0) toast(`ZIP 파일 ${badZips}개를 열 수 없습니다`, 'error');
+      if (excluded > 0 && !noImageZips && !backupZips && !badZips) toast(`이미지 파일이 없어 가져올 수 없습니다 (${excluded}개 파일 제외)`, 'error');
+      else if (excluded > 0) toast(`이미지·ZIP이 아닌 ${excluded}개 파일은 제외했습니다`, 'info');
+      else if (!noImageZips && !backupZips && !badZips) toast('지원되는 이미지 파일(JPG·PNG·HEIC 등)이나 사진 ZIP을 선택해 주세요', 'error');
+      setPhase('idle');
+      setProgress({ done: 0, total: 0, label: '', sub: '' });
+      if (inputRef.current) inputRef.current.value = '';
+      return;
+    }
+
+    if (zipImageCount > 0) toast(`📦 ZIP에서 사진 ${zipImageCount}장을 꺼냈습니다`, 'success');
+    if (excluded > 0) toast(`이미지·ZIP이 아닌 ${excluded}개 파일은 제외했습니다`, 'info');
+    if (zipInnerSkipped > 0) toast(`ZIP 안의 이미지가 아닌 ${zipInnerSkipped}개 항목은 제외했습니다`, 'info');
+    if (backupZips > 0) toast(`T-Log 백업 ZIP${backupZips > 1 ? ` ${backupZips}개` : ''}은 BACKUP & RESTORE에서 복원하세요`, 'info');
+    if (badZips > 0) toast(`ZIP 파일 ${badZips}개를 열 수 없습니다`, 'error');
+
     setTotalFiles(files.length);
-    setProgress({ done: 0, total: files.length, label: '사진 분석 준비 중…' });
+    setProgress({ done: 0, total: files.length, label: '사진 분석 준비 중…', sub: '' });
 
     const existingHashes = new Set((await db.photos.toArray()).map((p) => p.hash));
     const batchHashes = new Set<string>();
@@ -175,7 +328,7 @@ export default function ImportPage() {
         if (done % updateEvery === 0 || done === files.length) {
           const snapshot = results.slice(0, files.length).filter(Boolean) as PendingPhoto[];
           setItems(snapshot);
-          setProgress({ done, total: files.length, label: `EXIF·위치 분석 및 썸네일 생성 중… ${done} / ${files.length}` });
+          setProgress({ done, total: files.length, label: `EXIF·위치 분석 및 썸네일 생성 중… ${done} / ${files.length}`, sub: '' });
         }
         // yield to the UI thread
         await new Promise((r) => setTimeout(r, 0));
@@ -198,7 +351,7 @@ export default function ImportPage() {
     }
     setItems([...finalItems]);
     setPhase('ready');
-    setProgress({ done: files.length, total: files.length, label: '' });
+    setProgress({ done: files.length, total: files.length, label: '', sub: '' });
 
     try {
       const est = await getStorageInfo();
@@ -215,10 +368,26 @@ export default function ImportPage() {
     setPhase('idle');
     setItems([]);
     setImportResult(null);
-    setProgress({ done: 0, total: 0, label: '' });
+    setProgress({ done: 0, total: 0, label: '', sub: '' });
     setQuotaWarn('');
     if (inputRef.current) inputRef.current.value = '';
-    if (sourceInputRef.current) sourceInputRef.current.value = '';
+  };
+
+  const removePending = (id: string) => {
+    const next = recomputeBatchDuplicates(items.filter((it) => it.id !== id));
+    if (!next.length) {
+      resetAll();
+      toast('목록을 모두 비웠습니다', 'info');
+      return;
+    }
+    setItems(next);
+    toast('사진 1장을 목록에서 뺐습니다', 'info');
+  };
+
+  const clearAllPending = () => {
+    const n = items.length;
+    resetAll();
+    toast(`선택한 ${n}장을 목록에서 모두 비웠습니다`, 'info');
   };
 
   const applyManual = () => {
@@ -298,7 +467,7 @@ export default function ImportPage() {
     }
     setPhase('importing');
     const total = toImport.length;
-    setProgress({ done: 0, total, label: '사진을 저장하는 중…' });
+    setProgress({ done: 0, total, label: '사진을 저장하는 중…', sub: '' });
     let added = 0;
     let failed = 0;
     const pickedTrip = trips.find((t) => t.id === defaultTripId) || null;
@@ -352,7 +521,7 @@ export default function ImportPage() {
         failed += rows.length;
         toast('저장 중 오류: ' + (e as Error).message, 'error');
       }
-      setProgress({ done: Math.min(total, i + chunk.length), total, label: `IndexedDB에 저장 중… ${Math.min(total, i + chunk.length)} / ${total}` });
+      setProgress({ done: Math.min(total, i + chunk.length), total, label: `IndexedDB에 저장 중… ${Math.min(total, i + chunk.length)} / ${total}`, sub: '' });
       await new Promise((r) => setTimeout(r, 0));
     }
     if (pickedTrip && firstNewId && !pickedTrip.coverPhotoId) {
@@ -363,7 +532,6 @@ export default function ImportPage() {
     setPhase('done');
     setItems([]); // release preview memory
     if (inputRef.current) inputRef.current.value = '';
-    if (sourceInputRef.current) sourceInputRef.current.value = '';
     toast(`${added}장의 사진을 저장했습니다`, 'success');
   };
 
@@ -377,7 +545,7 @@ export default function ImportPage() {
           <h1 className="display">
             사진 가져오기 <em>photo engine</em>
           </h1>
-          <p className="page-sub">휴대폰 갤러리에서 사진을 여러 장 선택하세요. EXIF 촬영 날짜와 GPS 좌표를 읽어 위치·국가를 추정하고, 중복 사진은 자동으로 걸러 냅니다. 갤러리 선택기에서 위치 정보가 빠진다면 ‘📁 원본 파일로 선택 (위치 보존)’을 사용하세요.</p>
+          <p className="page-sub">휴대폰 갤러리에서 사진을 여러 장 고르거나, 사진을 압축한 .zip 파일을 한 번에 선택하세요. ZIP은 브라우저 안에서 자동으로 풀리고, EXIF 촬영 날짜와 GPS 좌표를 읽어 위치·국가를 추정하며 중복 사진은 자동으로 걸러 냅니다.</p>
         </div>
       </div>
 
@@ -396,6 +564,12 @@ export default function ImportPage() {
               setDrag(false);
               handleFiles(e.dataTransfer.files);
             }}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' || e.key === ' ') {
+                e.preventDefault();
+                inputRef.current?.click();
+              }
+            }}
             data-testid="dropzone"
             role="button"
             tabIndex={0}
@@ -403,42 +577,27 @@ export default function ImportPage() {
             <div className="dz-ico">
               <Icon name="upload" />
             </div>
-            <div className="dz-title">사진을 선택하거나 여기로 끌어다 놓으세요</div>
-            <div className="dz-sub">JPG · PNG · HEIC/HEIF 지원 · 여러 장 동시 선택 · 최대 1,000장 이상 대량 가져오기 최적화</div>
+            <div className="dz-title">사진이나 ZIP을 한 번에 가져오세요</div>
+            <div className="dz-sub">JPG · PNG · HEIC/HEIF · WEBP · ZIP 지원 · 여러 장 동시 선택 · 1,000장 이상 대량 가져오기 최적화</div>
             <div className="mt-16 dz-actions">
-              <span className="btn btn-primary btn-lg">
-                <Icon name="image" /> 사진 선택
-              </span>
               <button
                 type="button"
-                className="btn btn-white btn-lg dz-source-btn"
+                className="btn btn-primary btn-lg dz-pick-btn"
                 onClick={(e) => {
                   e.stopPropagation();
-                  sourceInputRef.current?.click();
+                  inputRef.current?.click();
                 }}
-                data-testid="source-file-btn"
+                data-testid="pick-btn"
               >
-                📁 원본 파일로 선택 (위치 보존)
+                {'📷 사진 · ZIP 한 번에 선택'}
               </button>
             </div>
-            <div className="dz-hint" data-testid="source-file-hint">
-              안드로이드 갤러리 선택기에서 위치가 빠질 때 사용하세요
+            <div className="dz-hint" data-testid="unified-hint">
+              {'사진이나 .zip 파일을 한 번에 고르세요 (안드로이드에서 위치가 빠질 땐 .zip 압축 후 선택)'}
             </div>
           </div>
           <input
             ref={inputRef}
-            type="file"
-            multiple
-            accept="image/*,.heic,.heif"
-            style={{ display: 'none' }}
-            onChange={(e) => {
-              handleFiles(e.target.files);
-              e.target.value = '';
-            }}
-            data-testid="file-input"
-          />
-          <input
-            ref={sourceInputRef}
             type="file"
             multiple
             accept="*/*"
@@ -447,13 +606,13 @@ export default function ImportPage() {
               handleFiles(e.target.files);
               e.target.value = '';
             }}
-            data-testid="source-file-input"
+            data-testid="file-input"
           />
           <div className="grid-3 mt-24">
             <div className="card card-pad-sm">
               <div className="eyebrow">STEP 1</div>
-              <div className="section-title" style={{ fontSize: 17, marginTop: 4 }}>📷 EXIF 분석</div>
-              <p className="small muted mt-8">촬영 날짜와 GPS 좌표를 읽어 국가·도시를 오프라인으로 추정합니다. EXIF가 없어도 오류 없이 수동 입력으로 처리됩니다.</p>
+              <div className="section-title" style={{ fontSize: 17, marginTop: 4 }}>📷 사진·ZIP 자동 해제</div>
+              <p className="small muted mt-8">사진은 바로, .zip은 브라우저 안에서 풀어 이미지만 꺼냅니다. 촬영 날짜와 GPS 좌표를 읽어 국가·도시를 오프라인으로 추정합니다. EXIF가 없어도 오류 없이 수동 입력으로 처리됩니다.</p>
             </div>
             <div className="card card-pad-sm">
               <div className="eyebrow coral">STEP 2</div>
@@ -484,7 +643,7 @@ export default function ImportPage() {
             <div className="progress-bar" style={{ width: `${progress.total ? (progress.done / progress.total) * 100 : 4}%` }} />
           </div>
           <div className="muted small mt-8">
-            {progress.done} / {progress.total}장 · 대량 사진도 화면이 멈추지 않도록 배치로 처리합니다
+            {progress.sub ? `${progress.sub} · ` : `${progress.done} / ${progress.total}장 · `}대량 사진도 화면이 멈추지 않도록 배치로 처리합니다
           </div>
         </div>
       )}
@@ -502,9 +661,11 @@ export default function ImportPage() {
                 <span className="chip chip-coral">중복 {counts.dup}장</span>
                 {counts.heic > 0 && <span className="chip chip-violet">HEIC {counts.heic}장</span>}
               </div>
-              <button className="btn btn-white btn-sm" onClick={resetAll}>
-                <Icon name="close" /> 취소
-              </button>
+              <div className="row wrap" style={{ justifyContent: 'flex-end', gap: 8 }}>
+                <button className="btn btn-danger btn-sm" onClick={clearAllPending} data-testid="pending-clear-all">
+                  <Icon name="trash" /> 전체 비우기
+                </button>
+              </div>
             </div>
             <div className="progress-track mt-16" style={{ height: 6 }}>
               <div className="progress-bar" style={{ width: '100%' }} />
@@ -633,21 +794,33 @@ export default function ImportPage() {
                       )}
                     </div>
                   </div>
-                  {!it.error && (
+                  <div className="import-actions">
+                    {!it.error && (
+                      <button
+                        className="btn btn-white btn-sm"
+                        onClick={() => {
+                          setManualId(it.id);
+                          setMDate(it.takenDate || '');
+                          setMCity(it.city || '');
+                          setMLat(it.lat !== null ? String(it.lat) : '');
+                          setMLng(it.lng !== null ? String(it.lng) : '');
+                        }}
+                        data-testid="pending-edit"
+                      >
+                        <Icon name="edit" /> 수정
+                      </button>
+                    )}
                     <button
-                      className="btn btn-white btn-sm"
-                      onClick={() => {
-                        setManualId(it.id);
-                        setMDate(it.takenDate || '');
-                        setMCity(it.city || '');
-                        setMLat(it.lat !== null ? String(it.lat) : '');
-                        setMLng(it.lng !== null ? String(it.lng) : '');
-                      }}
-                      data-testid="pending-edit"
+                      type="button"
+                      className="btn btn-danger btn-sm"
+                      onClick={() => removePending(it.id)}
+                      data-testid="pending-remove"
+                      aria-label={`${it.name} 목록에서 빼기`}
+                      title="목록에서 빼기"
                     >
-                      <Icon name="edit" /> 수정
+                      🗑️ 빼기
                     </button>
-                  )}
+                  </div>
                 </div>
               );
             })}

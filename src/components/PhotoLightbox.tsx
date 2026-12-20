@@ -3,7 +3,8 @@ import type { Photo, Trip } from '../types';
 import { db } from '../db/db';
 import { BlobImage } from './BlobImage';
 import { Icon } from './Icon';
-import { ConfirmDialog, useToast } from './ui';
+import { useToast } from './ui';
+import PhotoDeleteDialog from './PhotoDeleteDialog';
 import { estimatePlace, flagEmoji, findCityByName, koreanCountryName } from '../lib/geo';
 import { CITIES } from '../lib/cities';
 import { fromDateStr, pad2, toDateStr } from '../lib/format';
@@ -124,21 +125,10 @@ export default function PhotoLightbox({
     toast('대표 사진으로 지정했습니다', 'success');
   };
 
-  const doDelete = async () => {
-    const wasCover = photo.isCover;
-    const tid = photo.tripId;
-    await db.photos.delete(photo.id);
-    if (wasCover && tid) {
-      const nextCover = photos.find((p) => p.id !== photo.id && p.tripId === tid);
-      await db.trips.update(tid, { coverPhotoId: nextCover ? nextCover.id : null });
-    }
-    setConfirmDelete(false);
-    toast('사진을 삭제했습니다', 'success');
-    if (photos.length <= 1) {
-      onClose();
-    } else if (index >= photos.length - 1) {
-      onChangeIndex(Math.max(0, photos.length - 2));
-    }
+  const afterDelete = () => {
+    const remaining = photos.length - 1;
+    if (remaining <= 0) onClose();
+    else if (index > remaining - 1) onChangeIndex(remaining - 1);
   };
 
   return (
@@ -146,6 +136,19 @@ export default function PhotoLightbox({
       <div className="lb-stage" onClick={() => setZoom((z) => !z)}>
         <button className="lb-close" onClick={onClose} aria-label="닫기" type="button">
           <Icon name="close" />
+        </button>
+        <button
+          className="lb-delete-fab"
+          onClick={(e) => {
+            e.stopPropagation();
+            setConfirmDelete(true);
+          }}
+          aria-label="사진 삭제"
+          title="삭제"
+          type="button"
+          data-testid="lb-delete-fab"
+        >
+          🗑️
         </button>
         {index > 0 && (
           <button className="lb-nav prev" onClick={() => onChangeIndex(index - 1)} aria-label="이전 사진" type="button">
@@ -245,9 +248,12 @@ export default function PhotoLightbox({
       </div>
 
       {confirmDelete && (
-        <ConfirmDialog title="이 사진을 삭제할까요?" danger confirmLabel="삭제" onCancel={() => setConfirmDelete(false)} onConfirm={doDelete}>
-          기기(IndexedDB)에 저장된 원본과 썸네일이 함께 삭제되며 되돌릴 수 없습니다. 여행 앨범에서 제거만 하려면 대신 다른 여행으로 옮기거나 미분류로 변경하세요.
-        </ConfirmDialog>
+        <PhotoDeleteDialog
+          photoIds={[photo.id]}
+          tripId={photo.tripId}
+          onClose={() => setConfirmDelete(false)}
+          onDone={afterDelete}
+        />
       )}
     </div>
   );

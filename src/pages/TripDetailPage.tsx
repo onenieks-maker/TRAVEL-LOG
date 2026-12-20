@@ -8,6 +8,8 @@ import { coverPhotoOf } from '../components/TripCard';
 import { Icon } from '../components/Icon';
 import { ConfirmDialog, EmptyState, Modal, useToast } from '../components/ui';
 import PhotoLightbox from '../components/PhotoLightbox';
+import PhotoTile from '../components/PhotoTile';
+import PhotoDeleteDialog from '../components/PhotoDeleteDialog';
 import TripFormModal from '../components/TripFormModal';
 import TripMap from '../components/TripMap';
 import AIStoryPanel from '../components/AIStoryPanel';
@@ -43,6 +45,9 @@ export default function TripDetailPage() {
   const [delOriginals, setDelOriginals] = useState(false);
   const [lbIndex, setLbIndex] = useState<number | null>(null);
   const [photoLimit, setPhotoLimit] = useState(36);
+  const [selMode, setSelMode] = useState(false);
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+  const [deleteIds, setDeleteIds] = useState<string[] | null>(null);
 
   // itinerary form
   const [itDate, setItDate] = useState('');
@@ -91,6 +96,21 @@ export default function TripDetailPage() {
     if (trip && !nDate) setNDate(trip.startDate);
   }, [trip?.id]);
 
+  useEffect(() => {
+    setSelMode(false);
+    setSelectedIds(new Set());
+  }, [id]);
+
+  // drop selected ids that no longer exist (deleted elsewhere / album changed)
+  useEffect(() => {
+    setSelectedIds((prev) => {
+      if (!prev.size) return prev;
+      const alive = new Set(tripPhotos.map((p) => p.id));
+      const next = new Set([...prev].filter((pid) => alive.has(pid)));
+      return next.size === prev.size ? prev : next;
+    });
+  }, [tripPhotos]);
+
   if (trip === undefined) {
     return (
       <div className="page">
@@ -112,6 +132,19 @@ export default function TripDetailPage() {
   const dist = tripDistanceKm(trip, allPhotos, places);
   const shownPhotos = tripPhotos.slice(0, photoLimit);
   const geoPhotoCount = tripPhotos.filter((p) => p.lat !== null && p.lng !== null).length;
+  const allSelected = tripPhotos.length > 0 && tripPhotos.every((p) => selectedIds.has(p.id));
+
+  const toggleSelectPhoto = (pid: string) => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(pid)) next.delete(pid);
+      else next.add(pid);
+      return next;
+    });
+  };
+  const toggleSelectAll = () => {
+    setSelectedIds(allSelected ? new Set() : new Set(tripPhotos.map((p) => p.id)));
+  };
 
   const doDeleteTrip = async () => {
     const photoIds = tripPhotos.map((p) => p.id);
@@ -368,21 +401,70 @@ export default function TripDetailPage() {
             />
           ) : (
             <>
-              <div className="row-between">
+              <div className="gallery-toolbar">
                 <h3 className="section-title" style={{ fontSize: 19 }}>
                   📸 사진 갤러리
                 </h3>
-                <span className="muted small">사진을 누르면 크게 보고 위치·설명을 편집할 수 있어요</span>
+                <div className="gt-actions">
+                  {selMode ? (
+                    <>
+                      <span className="chip chip-sky">선택 {selectedIds.size} / {tripPhotos.length}</span>
+                      <button className="btn btn-white btn-sm" onClick={toggleSelectAll} type="button" data-testid="select-all-btn">
+                        {allSelected ? '전체 해제' : '전체 선택'}
+                      </button>
+                      <button
+                        className="btn btn-danger btn-sm"
+                        onClick={() => setDeleteIds([...selectedIds])}
+                        disabled={!selectedIds.size}
+                        type="button"
+                        data-testid="bulk-delete-btn"
+                      >
+                        🗑️ 선택한 {selectedIds.size}장 삭제
+                      </button>
+                      <button
+                        className="btn btn-white btn-sm"
+                        onClick={() => {
+                          setSelMode(false);
+                          setSelectedIds(new Set());
+                        }}
+                        type="button"
+                        data-testid="select-mode-cancel"
+                      >
+                        완료
+                      </button>
+                    </>
+                  ) : (
+                    <>
+                      <span className="muted small">사진을 누르면 크게 보고 위치·설명을 편집할 수 있어요</span>
+                      <button className="btn btn-white btn-sm" onClick={() => setSelMode(true)} type="button" data-testid="select-mode-btn">
+                        ☑️ 선택 삭제
+                      </button>
+                    </>
+                  )}
+                </div>
               </div>
               <div className="photo-grid" data-testid="trip-photo-grid">
                 {shownPhotos.map((p) => {
                   const idx = tripPhotos.findIndex((x) => x.id === p.id);
                   return (
-                    <button key={p.id} className="photo-tile" type="button" onClick={() => setLbIndex(idx)}>
-                      <BlobImage source={p.thumb} alt={p.caption || p.name} fallback="🖼️" />
-                      {p.isCover && <span className="pt-badge">★ 대표</span>}
-                      {p.caption ? <span className="pt-caption">{p.caption}</span> : p.city ? <span className="pt-caption">📍 {p.city}</span> : null}
-                    </button>
+                    <PhotoTile
+                      key={p.id}
+                      photo={p}
+                      testId="trip-photo-tile"
+                      selectMode={selMode}
+                      selected={selectedIds.has(p.id)}
+                      onToggleSelect={() => toggleSelectPhoto(p.id)}
+                      onOpen={() => setLbIndex(idx)}
+                      onDelete={() => setDeleteIds([p.id])}
+                      badge={p.isCover ? <span className="pt-badge">★ 대표</span> : undefined}
+                      caption={
+                        p.caption ? (
+                          <span className="pt-caption">{p.caption}</span>
+                        ) : p.city ? (
+                          <span className="pt-caption">📍 {p.city}</span>
+                        ) : undefined
+                      }
+                    />
                   );
                 })}
               </div>
@@ -677,6 +759,28 @@ export default function TripDetailPage() {
             </div>
           )}
         </Modal>
+      )}
+
+      {deleteIds && deleteIds.length > 0 && (
+        <PhotoDeleteDialog
+          photoIds={deleteIds}
+          tripId={trip.id}
+          tripTitle={trip.title}
+          onClose={() => setDeleteIds(null)}
+          onDone={() => {
+            if (selMode) {
+              setSelMode(false);
+              setSelectedIds(new Set());
+            } else {
+              setSelectedIds((prev) => {
+                const next = new Set(prev);
+                deleteIds.forEach((pid) => next.delete(pid));
+                return next;
+              });
+            }
+            setDeleteIds(null);
+          }}
+        />
       )}
 
       {confirmDel && (

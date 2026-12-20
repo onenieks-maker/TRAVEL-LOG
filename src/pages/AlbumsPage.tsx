@@ -1,10 +1,11 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { useArchive } from '../db/hooks';
 import TripCard from '../components/TripCard';
 import TripFormModal from '../components/TripFormModal';
-import { BlobImage } from '../components/BlobImage';
 import PhotoLightbox from '../components/PhotoLightbox';
+import PhotoTile from '../components/PhotoTile';
+import PhotoDeleteDialog from '../components/PhotoDeleteDialog';
 import { EmptyState } from '../components/ui';
 import { Icon } from '../components/Icon';
 import { fmtDuration, fmtRange, fmtDot } from '../lib/format';
@@ -16,6 +17,9 @@ export default function AlbumsPage() {
   const [showForm, setShowForm] = useState(false);
   const [lbIndex, setLbIndex] = useState<number | null>(null);
   const [showAllUnassigned, setShowAllUnassigned] = useState(false);
+  const [selMode, setSelMode] = useState(false);
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+  const [deleteIds, setDeleteIds] = useState<string[] | null>(null);
 
   const sorted = useMemo(
     () => [...trips].sort((a, b) => (a.startDate < b.startDate ? 1 : -1)),
@@ -27,6 +31,28 @@ export default function AlbumsPage() {
 
   const unassigned = useMemo(() => photos.filter((p) => !p.tripId).sort((a, b) => (b.takenAt || 0) - (a.takenAt || 0)), [photos]);
   const unassignedShown = showAllUnassigned ? unassigned : unassigned.slice(0, 18);
+  const allSelected = unassigned.length > 0 && unassigned.every((p) => selectedIds.has(p.id));
+
+  useEffect(() => {
+    setSelectedIds((prev) => {
+      if (!prev.size) return prev;
+      const alive = new Set(unassigned.map((p) => p.id));
+      const next = new Set([...prev].filter((pid) => alive.has(pid)));
+      return next.size === prev.size ? prev : next;
+    });
+  }, [unassigned]);
+
+  const toggleSelect = (pid: string) => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(pid)) next.delete(pid);
+      else next.add(pid);
+      return next;
+    });
+  };
+  const toggleSelectAll = () => {
+    setSelectedIds(allSelected ? new Set() : new Set(unassigned.map((p) => p.id)));
+  };
 
   return (
     <div className="page">
@@ -94,17 +120,60 @@ export default function AlbumsPage() {
             <h2 className="section-title">
               📥 미분류 사진 <span className="muted" style={{ fontSize: 14, fontFamily: 'var(--sans)', fontWeight: 700 }}>{unassigned.length.toLocaleString()}장</span>
             </h2>
-            <span className="muted small">사진을 누르면 여행 배정·날짜·위치를 편집할 수 있어요</span>
+            <div className="gt-actions">
+              {selMode ? (
+                <>
+                  <span className="chip chip-sky">선택 {selectedIds.size} / {unassigned.length}</span>
+                  <button className="btn btn-white btn-sm" onClick={toggleSelectAll} type="button" data-testid="unassigned-select-all">
+                    {allSelected ? '전체 해제' : '전체 선택'}
+                  </button>
+                  <button
+                    className="btn btn-danger btn-sm"
+                    onClick={() => setDeleteIds([...selectedIds])}
+                    disabled={!selectedIds.size}
+                    type="button"
+                    data-testid="unassigned-bulk-delete"
+                  >
+                    🗑️ 선택한 {selectedIds.size}장 삭제
+                  </button>
+                  <button
+                    className="btn btn-white btn-sm"
+                    onClick={() => {
+                      setSelMode(false);
+                      setSelectedIds(new Set());
+                    }}
+                    type="button"
+                    data-testid="unassigned-select-cancel"
+                  >
+                    완료
+                  </button>
+                </>
+              ) : (
+                <>
+                  <span className="muted small">사진을 누르면 여행 배정·날짜·위치를 편집할 수 있어요</span>
+                  <button className="btn btn-white btn-sm" onClick={() => setSelMode(true)} type="button" data-testid="unassigned-select-mode-btn">
+                    ☑️ 선택 삭제
+                  </button>
+                </>
+              )}
+            </div>
           </div>
           <div className="photo-grid" data-testid="unassigned-grid">
             {unassignedShown.map((p) => {
               const idx = unassigned.findIndex((x) => x.id === p.id);
               return (
-                <button key={p.id} className="photo-tile" onClick={() => setLbIndex(idx)} type="button">
-                  <BlobImage source={p.thumb} alt={p.name} fallback="🖼️" />
-                  <span className="pt-badge">{p.takenDate ? fmtDot(p.takenDate).slice(5) : '날짜 없음'}</span>
-                  {(p.city || p.countryName) && <span className="pt-caption">{p.city || p.countryName}</span>}
-                </button>
+                <PhotoTile
+                  key={p.id}
+                  photo={p}
+                  testId="unassigned-photo-tile"
+                  selectMode={selMode}
+                  selected={selectedIds.has(p.id)}
+                  onToggleSelect={() => toggleSelect(p.id)}
+                  onOpen={() => setLbIndex(idx)}
+                  onDelete={() => setDeleteIds([p.id])}
+                  badge={<span className="pt-badge">{p.takenDate ? fmtDot(p.takenDate).slice(5) : '날짜 없음'}</span>}
+                  caption={p.city || p.countryName ? <span className="pt-caption">{p.city || p.countryName}</span> : undefined}
+                />
               );
             })}
           </div>
@@ -138,6 +207,26 @@ export default function AlbumsPage() {
       {showForm && <TripFormModal photos={photos} onClose={() => setShowForm(false)} />}
       {lbIndex !== null && lbIndex < unassigned.length && (
         <PhotoLightbox photos={unassigned} index={lbIndex} onChangeIndex={setLbIndex} trips={trips} onClose={() => setLbIndex(null)} />
+      )}
+      {deleteIds && deleteIds.length > 0 && (
+        <PhotoDeleteDialog
+          photoIds={deleteIds}
+          tripId={null}
+          onClose={() => setDeleteIds(null)}
+          onDone={() => {
+            if (selMode) {
+              setSelMode(false);
+              setSelectedIds(new Set());
+            } else {
+              setSelectedIds((prev) => {
+                const next = new Set(prev);
+                deleteIds.forEach((pid) => next.delete(pid));
+                return next;
+              });
+            }
+            setDeleteIds(null);
+          }}
+        />
       )}
     </div>
   );
