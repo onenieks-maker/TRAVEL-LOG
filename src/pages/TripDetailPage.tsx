@@ -244,7 +244,7 @@ export default function TripDetailPage() {
     }
     const groups = new Map<string, typeof geo>();
     for (const p of geo) {
-      const key = p.city || p.countryName || `${(p.lat as number).toFixed(1)},${(p.lng as number).toFixed(1)}`;
+      const key = p.placeName || p.city || p.countryName || `${(p.lat as number).toFixed(1)},${(p.lng as number).toFixed(1)}`;
       groups.set(key, [...(groups.get(key) || []), p]);
     }
     let added = 0;
@@ -460,8 +460,8 @@ export default function TripDetailPage() {
                       caption={
                         p.caption ? (
                           <span className="pt-caption">{p.caption}</span>
-                        ) : p.city ? (
-                          <span className="pt-caption">📍 {p.city}</span>
+                        ) : p.city || p.placeName ? (
+                          <span className="pt-caption">📍 {p.placeName || p.city}</span>
                         ) : undefined
                       }
                     />
@@ -490,7 +490,7 @@ export default function TripDetailPage() {
               <button className="btn btn-soft btn-sm" onClick={autoPlacesFromGps} data-testid="auto-places-btn">
                 <Icon name="sparkles" /> GPS 사진에서 장소 후보 만들기
               </button>
-              <span className="muted small">오프라인 격자 지도입니다 — 타일 서버 없이 기기에서만 그려집니다</span>
+              <span className="muted small">온라인 타일 지도 · 차단/오프라인이면 내장 국가 윤곽 지도로 자동 전환됩니다</span>
             </div>
           </div>
 

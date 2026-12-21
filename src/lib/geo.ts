@@ -168,6 +168,40 @@ export function nearestCity(lat: number, lng: number, countryCode?: string | nul
   return null;
 }
 
+/** 국내 주요 권역(시·도) 대략 경계 — 오프라인 폴백에서 도시 목록에 없는 좌표를 권역명으로라도 표시 */
+const KR_REGIONS: { name: string; lat1: number; lat2: number; lng1: number; lng2: number }[] = [
+  { name: '제주', lat1: 33.0, lat2: 33.7, lng1: 126.0, lng2: 127.1 },
+  { name: '서울', lat1: 37.42, lat2: 37.72, lng1: 126.73, lng2: 127.19 },
+  { name: '인천', lat1: 37.28, lat2: 37.82, lng1: 124.5, lng2: 126.75 },
+  { name: '부산', lat1: 34.95, lat2: 35.36, lng1: 128.8, lng2: 129.32 },
+  { name: '대구', lat1: 35.72, lat2: 36.02, lng1: 128.38, lng2: 128.78 },
+  { name: '대전', lat1: 36.18, lat2: 36.5, lng1: 127.22, lng2: 127.56 },
+  { name: '광주', lat1: 35.05, lat2: 35.28, lng1: 126.65, lng2: 127.0 },
+  { name: '울산', lat1: 35.32, lat2: 35.72, lng1: 128.98, lng2: 129.5 },
+  { name: '세종', lat1: 36.38, lat2: 36.7, lng1: 126.9, lng2: 127.42 },
+  { name: '경기', lat1: 36.85, lat2: 38.3, lng1: 126.3, lng2: 127.9 },
+  { name: '강원', lat1: 37.0, lat2: 38.65, lng1: 127.05, lng2: 129.4 },
+  { name: '충북', lat1: 36.3, lat2: 37.25, lng1: 127.3, lng2: 128.7 },
+  { name: '충남', lat1: 35.95, lat2: 37.1, lng1: 125.9, lng2: 127.75 },
+  { name: '전북', lat1: 35.2, lat2: 36.2, lng1: 126.1, lng2: 127.9 },
+  { name: '전남', lat1: 34.0, lat2: 35.5, lng1: 125.0, lng2: 127.95 },
+  { name: '경북', lat1: 35.5, lat2: 37.3, lng1: 127.5, lng2: 130.0 },
+  { name: '경남', lat1: 34.5, lat2: 35.95, lng1: 127.5, lng2: 129.3 },
+];
+
+export function koreanRegion(lat: number, lng: number): string | null {
+  for (const r of KR_REGIONS) {
+    if (lat >= r.lat1 && lat <= r.lat2 && lng >= r.lng1 && lng <= r.lng2) return r.name;
+  }
+  return null;
+}
+
+export function formatCoord(lat: number, lng: number): string {
+  const ns = lat >= 0 ? 'N' : 'S';
+  const ew = lng >= 0 ? 'E' : 'W';
+  return `${Math.abs(lat).toFixed(4)}°${ns}, ${Math.abs(lng).toFixed(4)}°${ew}`;
+}
+
 export function estimatePlace(lat: number, lng: number): {
   countryCode: string | null;
   countryName: string | null;
@@ -175,7 +209,9 @@ export function estimatePlace(lat: number, lng: number): {
 } {
   const country = lookupCountry(lat, lng);
   const nc = nearestCity(lat, lng, country.countryCode, 180);
-  return { ...country, city: nc ? nc.city.name : null };
+  let city = nc ? nc.city.name : null;
+  if (!city && country.countryCode === 'KR') city = koreanRegion(lat, lng);
+  return { ...country, city };
 }
 
 export function flagEmoji(a2: string | null | undefined): string {

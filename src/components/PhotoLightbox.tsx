@@ -8,6 +8,8 @@ import PhotoDeleteDialog from './PhotoDeleteDialog';
 import { estimatePlace, flagEmoji, findCityByName, koreanCountryName } from '../lib/geo';
 import { CITIES } from '../lib/cities';
 import { fromDateStr, pad2, toDateStr } from '../lib/format';
+import { formatCoord } from '../lib/geo';
+import LocationPicker from './LocationPicker';
 
 export default function PhotoLightbox({
   photos,
@@ -30,6 +32,8 @@ export default function PhotoLightbox({
   const [cityInput, setCityInput] = useState('');
   const [latInput, setLatInput] = useState('');
   const [lngInput, setLngInput] = useState('');
+  const [placeNameInput, setPlaceNameInput] = useState('');
+  const [pickedGeo, setPickedGeo] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [zoom, setZoom] = useState(false);
 
@@ -41,6 +45,8 @@ export default function PhotoLightbox({
     setCityInput(photo.city || '');
     setLatInput(photo.lat !== null ? String(photo.lat) : '');
     setLngInput(photo.lng !== null ? String(photo.lng) : '');
+    setPlaceNameInput(photo.placeName || '');
+    setPickedGeo(false);
     setZoom(false);
   }, [photo?.id]);
 
@@ -75,31 +81,35 @@ export default function PhotoLightbox({
     const cityMatch = cityInput.trim() ? findCityByName(cityInput) : null;
     const latNum = latInput.trim() === '' ? null : Number(latInput);
     const lngNum = lngInput.trim() === '' ? null : Number(lngInput);
-    if (cityMatch && (photo.city !== cityMatch.name || photo.lat !== cityMatch.lat)) {
+    const validCoord =
+      latNum !== null && lngNum !== null && isFinite(latNum) && isFinite(lngNum) && Math.abs(latNum) <= 90 && Math.abs(lngNum) <= 180;
+    const placeText = placeNameInput.trim() || photo.placeName || null;
+    if (!pickedGeo && cityMatch && (photo.city !== cityMatch.name || photo.lat !== cityMatch.lat)) {
       patch.lat = cityMatch.lat;
       patch.lng = cityMatch.lng;
       patch.gpsSource = 'manual';
       patch.countryCode = cityMatch.country;
       patch.countryName = koreanCountryName(cityMatch.country);
       patch.city = cityMatch.name;
-    } else if (latNum !== null && lngNum !== null && isFinite(latNum) && isFinite(lngNum)) {
-      if (latNum !== photo.lat || lngNum !== photo.lng) {
-        const est = estimatePlace(latNum, lngNum);
-        patch.lat = latNum;
-        patch.lng = lngNum;
-        patch.gpsSource = 'manual';
-        patch.countryCode = est.countryCode;
-        patch.countryName = est.countryName;
-        patch.city = cityInput.trim() || est.city;
-      }
+      patch.placeName = placeText;
+    } else if (validCoord && (pickedGeo || latNum !== photo.lat || lngNum !== photo.lng || cityInput.trim() || placeNameInput.trim() !== (photo.placeName || ''))) {
+      const est = estimatePlace(latNum as number, lngNum as number);
+      patch.lat = latNum as number;
+      patch.lng = lngNum as number;
+      patch.gpsSource = 'manual';
+      patch.countryCode = est.countryCode;
+      patch.countryName = est.countryName;
+      patch.city = cityInput.trim() || est.city;
+      patch.placeName = placeText;
     } else if (!cityMatch && cityInput.trim() === '' && latInput.trim() === '' && lngInput.trim() === '') {
-      if (photo.lat !== null || photo.lng !== null) {
+      if (photo.lat !== null || photo.lng !== null || photo.city || photo.placeName) {
         patch.lat = null;
         patch.lng = null;
         patch.gpsSource = 'none';
         patch.countryCode = null;
         patch.countryName = null;
         patch.city = null;
+        patch.placeName = null;
       }
     }
     try {
@@ -204,6 +214,11 @@ export default function PhotoLightbox({
             </span>
             <span className="muted small">{photo.gpsSource === 'exif' ? 'GPS 원본' : photo.gpsSource === 'manual' ? '수동 입력' : 'GPS 없음'}</span>
           </div>
+          {photo.placeName && (
+            <div className="small muted" style={{ marginBottom: 6 }} data-testid="lb-place-name">
+              📍 {photo.placeName}
+            </div>
+          )}
           <input type="text" list="lb-city-dl" value={cityInput} onChange={(e) => setCityInput(e.target.value)} placeholder="도시 이름 (예: 오사카)" />
           <datalist id="lb-city-dl">
             {CITIES.map((c) => (
@@ -214,6 +229,26 @@ export default function PhotoLightbox({
             <input type="number" step="0.0001" value={latInput} onChange={(e) => setLatInput(e.target.value)} placeholder="위도 (lat)" aria-label="위도" />
             <input type="number" step="0.0001" value={lngInput} onChange={(e) => setLngInput(e.target.value)} placeholder="경도 (lng)" aria-label="경도" />
           </div>
+          <div className="mt-8">
+            <LocationPicker
+              lat={latInput.trim() !== '' && isFinite(Number(latInput)) ? Number(latInput) : null}
+              lng={lngInput.trim() !== '' && isFinite(Number(lngInput)) ? Number(lngInput) : null}
+              height={190}
+              testId="lightbox-location-picker"
+              onChange={(loc) => {
+                setPickedGeo(true);
+                setLatInput(String(Number(loc.lat.toFixed(6))));
+                setLngInput(String(Number(loc.lng.toFixed(6))));
+                if (loc.city) setCityInput(loc.city);
+                if (loc.placeName) setPlaceNameInput(loc.placeName);
+              }}
+            />
+          </div>
+          {!photo.lat && (
+            <div className="small muted mt-8" data-testid="lb-no-gps-hint">
+              이 사진에는 GPS 위치가 없습니다. 지도를 클릭하거나 장소를 검색해 직접 지정한 뒤 저장하세요.
+            </div>
+          )}
         </div>
 
         <div className="field">
@@ -243,7 +278,7 @@ export default function PhotoLightbox({
         <div className="small muted" style={{ wordBreak: 'break-all' }}>
           {photo.name} · {Math.round(photo.size / 1024).toLocaleString()}KB{photo.width ? ` · ${photo.width}×${photo.height}` : ''}
           {photo.camera ? ` · ${photo.camera}` : ''}
-          {photo.lat !== null && photo.lng !== null ? ` · ${photo.lat.toFixed(4)}, ${photo.lng.toFixed(4)}` : ''}
+          {photo.lat !== null && photo.lng !== null ? ` · ${formatCoord(photo.lat, photo.lng)}` : ''}
         </div>
       </div>
 

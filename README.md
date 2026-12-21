@@ -1,7 +1,7 @@
 # T-Log — Every Journey Becomes a Story
 
 > 휴대폰 사진을 불러오는 순간, 나의 여행 역사가 자동으로 만들어지는 **로컬 우선(Local-first) 평생 여행 아카이브**.
-> 저장소: `onenieks-maker/TRAVEL-LOG` · 배포: **https://onenieks-maker.github.io/TRAVEL-LOG/**
+> 저장소: `onenieks-maker/TRAVEL-LOG` · 배포: **https://onenieks-maker.github.io/TRAVEL-LOG/** · 미러: https://onenieks-maker.github.io/JuGu/t-log/
 
 브랜드명은 **T-Log** (부제 `Every Journey Becomes a Story`)이며, 기존 `tmp/JuGu/`·`HEROES`·`SUVIOL`과 코드·저장소가 완전히 분리된 독립 프로젝트입니다.
 
@@ -22,9 +22,9 @@
 | 프런트엔드 | React 18 + TypeScript + Vite (`base: '/TRAVEL-LOG/'`) |
 | 라우팅 | React Router HashRouter + `404.html` SPA 폴백 (GitHub Pages 프로젝트 경로 대응) |
 | 저장 | IndexedDB (Dexie) — `photos, trips, itinerary, expenses, notes, places, discoveries, stories, kv` |
-| 사진 엔진 | `exifr`(EXIF 날짜·GPS), `heic2any`(HEIC → JPEG 변환, 실패 시 안전 폴백), Canvas/OffscreenCanvas 썸네일, SHA-256 중복 탐지 |
-| 지도 | Leaflet + `world-atlas` GeoJSON(오프라인 국가 지도) + `d3-geo`, 오프라인 격자(graticule) 레이어 — 타일 서버 요청 없음 |
-| 지역 추정 | `i18n-iso-countries` 한국어 국가명 + 번들 도시 목록(약 380곳) — 좌표→국가/도시 오프라인 추정 |
+| 사진 엔진 | 로컬 번들 `exifr` + **자체 TIFF/EXIF/GPS 파서(`src/lib/exifTiff.ts`)** — 빅엔디안(MM)·리틀엔디안(II), GPS IFD/RATIONAL 분수, HEIC/AXIF Exif 아이템, XMP-only GPS·0/0 마스킹 감지. 촬영일은 `DateTimeOriginal → DateTimeDigitized → ModifyDate → 파일명 날짜 → 파일 수정일` 순 폴백(어느 출처인지 UI에 표기). `heic2any`(HEIC → JPEG 변환, 실패 시 안전 폴백), Canvas/OffscreenCanvas 썸네일, SHA-256 중복 탐지. **EXIF는 썸네일·변환보다 먼저 읽어, 뒤 단계가 느려도 GPS·촬영일을 잃지 않음** |
+| 지도 | Leaflet + `world-atlas` GeoJSON(오프라인 국가 윤곽·격자, 타일 실패 시 자동 폴백) + **온라인 타일(Esri World Street Map, HTTPS·CORS·API 키 없음)**. 오프라인 모드(픽클 미니앱 패키지 `<meta name="tlog-offline">`)에서는 외부 타일을 아예 요청하지 않음 |
+| 위치·지명 | **역지오코딩**(BigDataCloud `reverse-geocode-client` 한국어 행정구역 → 실패 시 Nominatim) + **장소 검색**(Nominatim, 실패/오프라인 시 번들 도시 목록 폴백) + 오프라인 국가/도시/국내 17개 시·도 권역 폴백. **지도 클릭·장소 검색으로 위치 직접 지정** 가능(가져오기 미리보기·사진 상세·일괄 지정) |
 | 백업 | JSON / JSZip ZIP(사진 원본 Blob + 썸네일 + `backup.json` 매니페스트) |
 | 차트 | 자체 SVG/CSS 차트 (도넛·바) |
 | 폰트 | `@fontsource` 번들 (Playfair Display · Cormorant Garamond, 라틴 세리프) + 한글은 기기 시스템 폰트(Apple SD Gothic Neo · Noto Sans KR · Malgun Gothic) — 외부 폰트 요청 없음 |
@@ -105,6 +105,8 @@ npm run preview    # http://localhost:4173/TRAVEL-LOG/
 | **원터치 사진·ZIP 통합 + 쉬운 사진 삭제** 로컬 E2E: ZIP 자동 해제(내부 EXIF JPEG 날짜 2024-05-10·GPS 일본·오사카, 원본 바이트 SHA-256 일치, `__MACOSX`·숨김·비이미지 제외), T-Log 백업 ZIP·무이미지·손상 ZIP 가드, 미리보기 빼기·전체 비우기, 단건 삭제, 선택 삭제, 앨범에서 빼기/완전 삭제, 대표 사진 보정, 새로고침 영속성, PC·모바일 넘침 0 | **117/117 PASS** (pick 31 + zip/delete 86) |
 | **원터치·삭제 라이브 재검증** (`https://onenieks-maker.github.io/TRAVEL-LOG/`): 원터치 선택 UI 32/32, ZIP 가져오기→미리보기 빼기→단건·선택 삭제→앨범에서 빼기/완전 삭제→대표 사진 보정→리로드 유지 + 모바일 49/49, 기존 전체 회귀 53/53, 콘솔/HTTP 에러 0 | **134/134 PASS** |
 | 기존 로컬 회귀 재실행 (`e2e1` 42/42, `e2e2` 148/148, `e2e3` 39/39) | **229/229 PASS** |
+| **EXIF/GPS 재구축 E2E** (`qa/exif_gps_e2e.py`, PC 1280×800 + 모바일 390×844): 리틀엔디안 JPEG(용인 37.3398,127.0738 · 2025-08-15), 빅엔디안 JPEG(오사카 34.6937,135.5023 · 2024-05-10), HEIC+EXIF, XMP-only GPS, GPS 0/0 마스킹 배지, EXIF 없음(파일명 날짜·파일 수정일 폴백) → 역지오코딩 한국어 지명(경기도 용인시 수지구 동천동 / 오사카부 오사카시 기타구) → 장소 검색(오사카성·서울역)·지도 클릭 수동 지정 → IndexedDB 저장·새로고침 유지 → 라이트박스 위치 편집기 → 여행 상세 지도 타일·마커, 콘솔/HTTP 오류 0·가로 넘침 0 | **90/90 PASS** |
+| **픽클 미니앱 오프라인 패키지** (`mini-apps/t-log`, 외부 요청 0): EXIF/GPS(LE·BE·HEIC·XMP·마스킹) 추출, 오프라인 국가 윤곽 지도, 번들 도시 검색 폴백, 저장·유지 | **20/20 PASS** |
 
 *상세 테스트 스크립트는 저장소에 포함하지 않았고(로컬 `qa/`에서 실행), 결과 요약은 위 표와 완료 보고에 기재했습니다.*
 
@@ -113,7 +115,7 @@ npm run preview    # http://localhost:4173/TRAVEL-LOG/
 - **실기기 검증 미완료**: 실물 iPhone(iOS Safari)·Android Chrome의 갤러리 사진 선택 피커와 HEIC 원본 변환은 실기기에서 확인하지 못했습니다. Chromium 기반 자동화(데스크톱·모바일 뷰포트)로만 검증했습니다.
 - **HEIC 변환**: `heic2any`는 브라우저 WASM/JS 변환에 의존합니다. 변환 실패 시에도 오류 없이 원본을 보관하고 placeholder로 표시하는 안전 폴백만 검증했습니다(실제 HEIC 파일 변환 성공 여부는 실기기·브라우저별 확인 필요).
 - **AI 서버 미배포**: 서버리스 프록시 예시 코드만 저장소에 포함했고 실제 배포는 하지 않았습니다. 기본 동작은 로컬 에디토리얼 엔진이며, 프록시 연결 실패 처리 흐름은 테스트로 검증했습니다.
-- **오프라인 지도**: 타일 서버 없이 110m 해상도 세계 지도 GeoJSON과 자체 격자 레이어로 그립니다. 지도 경계는 단순화되어 있어 해안·소수 섬 좌표는 가장 가까운 국가(700km 이내)로 추정될 수 있습니다. 도시 추정은 번들 도시 목록 기준(약 180km 이내).
+- **지도·역지오코딩 네트워크 의존**: 실지도 타일은 Esri World Street Map(HTTPS·CORS·키 없음), 상세 지명은 BigDataCloud/Nominatim 공개 API를 씁니다. 네트워크가 없거나 막히면(픽클 미니앱은 외부 네트워크가 차단됨) 온라인 타일을 요청하지 않고 내장 국가 윤곽 지도 + 오프라인 도시/권역 지명으로 자동 폴백합니다. Nominatim 사용 정책에 맞춰 검색은 1.1초 간격으로 조절합니다. 세계 지도 경계는 110m 해상도로 단순화되어 해안·소수 섬 좌표는 가장 가까운 국가(700km 이내)로 추정될 수 있습니다.
 - **대륙·기념일 등**: 공휴일·환율 자동 조회는 없으며, 외화 경비는 사용자가 원화 환산액을 직접 입력합니다.
 - **다중 기기 동기화 없음**: 설계상 로컬 우선(IndexedDB)이며 서버 동기화는 없습니다. 백업 파일(JSON/ZIP)으로 기기 간 이동합니다.
 - **실사진 100장 1차 테스트**: PRD 권고에 따라 실제 사진으로 1차 테스트하는 단계는 대표님 기기에서 진행해 주시면 됩니다(1,000장 합성 세트로 성능·메모리는 검증 완료).

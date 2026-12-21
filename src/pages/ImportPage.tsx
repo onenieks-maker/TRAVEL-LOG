@@ -1,11 +1,14 @@
 import { useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import JSZip from 'jszip';
-import { useArchive } from '../db/hooks';
+import { useTrips } from '../db/hooks';
 import { db, uid } from '../db/db';
 import type { PendingPhoto, Photo } from '../types';
-import { analyzeFile, placeholderThumbBlob, isHeicFile } from '../lib/exif';
-import { findCityByName, koreanCountryName, estimatePlace } from '../lib/geo';
+import { analyzeFile, placeholderThumbBlob, isHeicFile, withTimeout } from '../lib/exif';
+import { findCityByName, koreanCountryName, estimatePlace, formatCoord } from '../lib/geo';
+import { reverseGeocode } from '../lib/geocode';
+import { OFFLINE_MODE } from '../lib/offlineMode';
+import LocationPicker, { type PickedLocation } from '../components/LocationPicker';
 import { CITIES } from '../lib/cities';
 import { fmtBytes, getStorageInfo } from '../lib/backup';
 import { fromDateStr, fmtDot, toDateStr } from '../lib/format';
@@ -17,6 +20,32 @@ type Phase = 'idle' | 'analyzing' | 'ready' | 'importing' | 'done';
 type FilterTab = 'all' | 'exif' | 'noexif' | 'dup';
 
 const PAGE = 48;
+
+// Android WebView(IndexedDB 제한·정지 환경)에서도 화면이 멈추지 않도록 db 호출에 상한 시간을 둔다.
+const DB_READ_TIMEOUT_MS = 1000;
+const DB_WRITE_TIMEOUT_MS = 15000;
+const DB_UPDATE_TIMEOUT_MS = 3000;
+// IndexedDB를 읽을 수 없을 때를 위한 세션 메모리 폴백(이번 세션에서 저장한 해시)
+const memoryHashes = new Set<string>();
+
+/** 선택 직후 진행 UI가 먼저 그려지도록 한 틱 양보 */
+const yieldToPaint = () => new Promise<void>((r) => setTimeout(r, 0));
+
+/** 기존 사진 해시(중복 판정)를 인덱스에서만 읽는다. 전체 사진(원본 Blob 포함)을 toArray()로 읽지 않는다. */
+async function loadExistingHashes(): Promise<Set<string>> {
+  const set = new Set<string>(memoryHashes);
+  try {
+    const keys = await withTimeout(
+      db.photos.orderBy('hash').uniqueKeys() as unknown as Promise<unknown[]>,
+      DB_READ_TIMEOUT_MS,
+      [] as unknown[],
+    );
+    for (const k of keys) if (typeof k === 'string') set.add(k);
+  } catch {
+    /* IndexedDB를 쓸 수 없는 WebView — 메모리 폴백만으로 계속 진행 */
+  }
+  return set;
+}
 
 // Direct picks accept any image the browser reports plus common photo extensions.
 const DIRECT_IMAGE_EXT = /\.(heic|heif|jpe?g|png|webp|gif|bmp|tiff?)$/i;
@@ -47,7 +76,9 @@ function isZipLike(f: File): boolean {
 async function looksLikeZip(f: File): Promise<boolean> {
   if (f.size < 4) return false;
   try {
-    const head = new Uint8Array(await f.slice(0, 4).arrayBuffer());
+    const buf = await withTimeout(f.slice(0, 4).arrayBuffer(), 800, null as ArrayBuffer | null);
+    if (!buf) return false;
+    const head = new Uint8Array(buf);
     return head[0] === 0x50 && head[1] === 0x4b && (head[2] === 0x03 || head[2] === 0x05 || head[2] === 0x07);
   } catch {
     return false;
@@ -80,7 +111,7 @@ function recomputeBatchDuplicates(list: PendingPhoto[]): PendingPhoto[] {
 }
 
 export default function ImportPage() {
-  const { trips } = useArchive();
+  const trips = useTrips();
   const navigate = useNavigate();
   const toast = useToast();
   const inputRef = useRef<HTMLInputElement | null>(null);
@@ -101,6 +132,11 @@ export default function ImportPage() {
   const [mLng, setMLng] = useState('');
   const [bulkDate, setBulkDate] = useState('');
   const [bulkCity, setBulkCity] = useState('');
+  const [bulkGeo, setBulkGeo] = useState<PickedLocation | null>(null);
+  const [showBulkMap, setShowBulkMap] = useState(false);
+  const [mPlaceName, setMPlaceName] = useState('');
+  const [mGeo, setMGeo] = useState<PickedLocation | null>(null);
+  const enrichSeq = useRef(0);
   const [drag, setDrag] = useState(false);
   const [quotaWarn, setQuotaWarn] = useState('');
 
@@ -109,10 +145,11 @@ export default function ImportPage() {
     const noexif = items.filter((i) => i.dateSource === 'none').length;
     const manual = items.filter((i) => i.dateSource === 'manual').length;
     const exif = items.filter((i) => i.dateSource === 'exif').length;
+    const filename = items.filter((i) => i.dateSource === 'filename').length;
     const gps = items.filter((i) => i.lat !== null).length;
     const heic = items.filter((i) => i.isHeic).length;
     const errors = items.filter((i) => i.error).length;
-    return { dup, noexif, manual, exif, gps, heic, errors };
+    return { dup, noexif, manual, exif, filename, gps, heic, errors };
   }, [items]);
 
   const toImport = useMemo(
@@ -122,11 +159,54 @@ export default function ImportPage() {
   const skippedDup = items.filter((i) => !i.error && (i.duplicateInBatch || i.duplicateInDb)).length;
 
   const filtered = useMemo(() => {
-    if (filterTab === 'exif') return items.filter((i) => i.dateSource === 'exif' || i.dateSource === 'manual');
+    if (filterTab === 'exif') return items.filter((i) => i.dateSource === 'exif' || i.dateSource === 'filename' || i.dateSource === 'manual');
     if (filterTab === 'noexif') return items.filter((i) => i.dateSource === 'none');
     if (filterTab === 'dup') return items.filter((i) => i.duplicateInBatch || i.duplicateInDb);
     return items;
   }, [items, filterTab]);
+
+  // EXIF GPS로 얻은 좌표의 상세 지명(한국어 행정구역)을 온라인 역지오코딩으로 백그라운드 보강
+  const enrichPlaces = (list: PendingPhoto[]) => {
+    if (OFFLINE_MODE) return;
+    const seq = ++enrichSeq.current;
+    const groups = new Map<string, PendingPhoto[]>();
+    for (const it of list) {
+      if (it.error || it.lat === null || it.lng === null) continue;
+      const k = `${it.lat.toFixed(3)},${it.lng.toFixed(3)}`;
+      const arr = groups.get(k) || [];
+      arr.push(it);
+      groups.set(k, arr);
+    }
+    const entries = [...groups.values()].slice(0, 80);
+    let cursor = 0;
+    const worker = async () => {
+      while (cursor < entries.length) {
+        if (seq !== enrichSeq.current) return;
+        const ps = entries[cursor++];
+        const lat = ps[0].lat;
+        const lng = ps[0].lng;
+        if (lat === null || lng === null) continue;
+        try {
+          const p = await reverseGeocode(lat, lng);
+          if (seq !== enrichSeq.current) return;
+          if (p.source === 'online' && p.placeName) {
+            const ids = new Set(ps.map((x) => x.id));
+            setItems((prev) => prev.map((it) => (ids.has(it.id) && !it.placeName ? { ...it, placeName: p.placeName } : it)));
+          }
+        } catch {
+          /* 오프라인/차단 — 오프라인 지명 유지 */
+        }
+      }
+    };
+    void Promise.all([worker(), worker()]);
+  };
+
+  const locText = (it: PendingPhoto): string => {
+    const detail = it.placeName || it.city;
+    if (it.countryName && detail) return `${it.countryName} · ${detail}`;
+    if (detail || it.countryName) return (detail || it.countryName) as string;
+    return it.lat !== null && it.lng !== null ? formatCoord(it.lat, it.lng) : '';
+  };
 
   const handleFiles = async (fileList: FileList | File[] | null) => {
     if (!fileList) return;
@@ -245,8 +325,11 @@ export default function ImportPage() {
 
     setTotalFiles(files.length);
     setProgress({ done: 0, total: files.length, label: '사진 분석 준비 중…', sub: '' });
+    // 무거운 분석 전에 진행 화면을 먼저 그린다
+    await yieldToPaint();
 
-    const existingHashes = new Set((await db.photos.toArray()).map((p) => p.hash));
+    // 중복 확인용 기존 해시 — 인덱스만 읽고 1초 넘으면 메모리 폴백으로 계속
+    const existingHashes = await loadExistingHashes();
     const batchHashes = new Set<string>();
     const results: (PendingPhoto | undefined)[] = new Array(files.length);
     let cursor = 0;
@@ -286,7 +369,10 @@ export default function ImportPage() {
             countryCode: a.countryCode,
             countryName: a.countryName,
             city: a.city,
+            placeName: null,
             camera: a.camera,
+            gpsRedactedByOs: a.gpsRedactedByOs,
+            readError: a.readError,
             duplicateInBatch: dupInBatch,
             duplicateInDb: dupInDb,
           };
@@ -317,7 +403,9 @@ export default function ImportPage() {
             countryCode: null,
             countryName: null,
             city: null,
+            placeName: null,
             camera: null,
+            gpsRedactedByOs: false,
             duplicateInBatch: false,
             duplicateInDb: false,
             error: (e as Error).message || '파일을 분석하지 못했습니다',
@@ -352,9 +440,10 @@ export default function ImportPage() {
     setItems([...finalItems]);
     setPhase('ready');
     setProgress({ done: files.length, total: files.length, label: '', sub: '' });
+    enrichPlaces(finalItems);
 
     try {
-      const est = await getStorageInfo();
+      const est = await withTimeout(getStorageInfo(), 1500, { supported: false, usage: 0, quota: 0, pct: 0, persisted: null });
       const totalBytes = finalItems.reduce((a, i) => a + i.size, 0);
       if (est.supported && est.quota > 0 && est.usage + totalBytes > est.quota * 0.9) {
         setQuotaWarn(`저장 공간이 부족할 수 있습니다. 예상 추가 용량 ${fmtBytes(totalBytes)} · 남은 공간 ${fmtBytes(Math.max(0, est.quota - est.usage))}. 일부만 가져오거나 BACKUP에서 정리 후 다시 시도하세요.`);
@@ -394,28 +483,45 @@ export default function ImportPage() {
     if (!manualId) return;
     const lat = mLat.trim() === '' ? null : Number(mLat);
     const lng = mLng.trim() === '' ? null : Number(mLng);
+    const validLatLng = lat !== null && lng !== null && isFinite(lat) && isFinite(lng) && Math.abs(lat) <= 90 && Math.abs(lng) <= 180;
+    const cur = items.find((it) => it.id === manualId) || null;
     let patch: Partial<PendingPhoto> = {};
-    if (mDate) {
+    if (mDate && (!cur || mDate !== cur.takenDate || cur.dateSource === 'none')) {
       const d = fromDateStr(mDate);
       patch.takenAt = d.getTime();
       patch.takenDate = toDateStr(d);
       patch.dateSource = 'manual';
     }
-    if (mCity.trim()) {
-      const c = findCityByName(mCity);
-      if (c) {
-        patch = { ...patch, lat: c.lat, lng: c.lng, gpsSource: 'manual', countryCode: c.country, countryName: koreanCountryName(c.country), city: c.name };
-      } else if (lat !== null && lng !== null && isFinite(lat) && isFinite(lng)) {
-        const est = estimatePlace(lat, lng);
-        patch = { ...patch, lat, lng, gpsSource: 'manual', countryCode: est.countryCode, countryName: est.countryName, city: mCity.trim() };
-      } else {
-        patch = { ...patch, city: mCity.trim() };
-      }
-    } else if (lat !== null && lng !== null && isFinite(lat) && isFinite(lng)) {
-      const est = estimatePlace(lat, lng);
-      patch = { ...patch, lat, lng, gpsSource: 'manual', countryCode: est.countryCode, countryName: est.countryName, city: est.city };
-    } else if (mCity.trim() === '' && mLat.trim() === '' && mLng.trim() === '') {
-      // keep
+    const cityText = mCity.trim();
+    const cityMatch = cityText ? findCityByName(cityText) : null;
+    const manualPlace = mPlaceName.trim() || mGeo?.placeName || null;
+    if (validLatLng) {
+      const est = estimatePlace(lat as number, lng as number);
+      patch = {
+        ...patch,
+        lat: lat as number,
+        lng: lng as number,
+        gpsSource: 'manual',
+        countryCode: mGeo?.countryCode ?? est.countryCode,
+        countryName: mGeo?.countryName ?? est.countryName,
+        city: cityText || mGeo?.city || est.city,
+        placeName: manualPlace,
+      };
+    } else if (cityMatch) {
+      patch = {
+        ...patch,
+        lat: cityMatch.lat,
+        lng: cityMatch.lng,
+        gpsSource: 'manual',
+        countryCode: cityMatch.country,
+        countryName: koreanCountryName(cityMatch.country),
+        city: cityMatch.name,
+        placeName: manualPlace,
+      };
+    } else if (cityText) {
+      patch = { ...patch, city: cityText, placeName: manualPlace };
+    } else if (cityText === '' && mLat.trim() === '' && mLng.trim() === '') {
+      patch = { ...patch, lat: null, lng: null, gpsSource: 'none', countryCode: null, countryName: null, city: null, placeName: null };
     }
     setItems((prev) => prev.map((it) => (it.id === manualId ? { ...it, ...patch } : it)));
     setManualId(null);
@@ -423,8 +529,8 @@ export default function ImportPage() {
   };
 
   const applyBulk = () => {
-    if (!bulkDate && !bulkCity.trim()) {
-      toast('일괄 적용할 날짜나 도시를 입력해 주세요', 'error');
+    if (!bulkDate && !bulkCity.trim() && !bulkGeo) {
+      toast('일괄 적용할 날짜·도시·위치를 입력해 주세요', 'error');
       return;
     }
     const city = bulkCity.trim() ? findCityByName(bulkCity) : null;
@@ -439,15 +545,23 @@ export default function ImportPage() {
           patch.takenDate = toDateStr(d);
           patch.dateSource = 'manual';
         }
-        if (bulkCity.trim() && it.lat === null) {
-          if (city) {
+        if (it.lat === null) {
+          if (bulkGeo) {
+            patch.lat = bulkGeo.lat;
+            patch.lng = bulkGeo.lng;
+            patch.gpsSource = 'manual';
+            patch.countryCode = bulkGeo.countryCode;
+            patch.countryName = bulkGeo.countryName;
+            patch.city = bulkGeo.city || city?.name || bulkCity.trim() || null;
+            patch.placeName = bulkGeo.placeName || null;
+          } else if (city) {
             patch.lat = city.lat;
             patch.lng = city.lng;
             patch.gpsSource = 'manual';
             patch.countryCode = city.country;
             patch.countryName = koreanCountryName(city.country);
             patch.city = city.name;
-          } else {
+          } else if (bulkCity.trim()) {
             patch.city = bulkCity.trim();
           }
         }
@@ -457,6 +571,8 @@ export default function ImportPage() {
     );
     setBulkDate('');
     setBulkCity('');
+    setBulkGeo(null);
+    setShowBulkMap(false);
     toast(changed ? `${changed}장에 일괄 적용했습니다` : '적용할 사진이 없습니다', changed ? 'success' : 'info');
   };
 
@@ -501,6 +617,7 @@ export default function ImportPage() {
             countryCode: it.countryCode,
             countryName: it.countryName,
             city: it.city,
+            placeName: it.placeName ?? null,
             tripId: pickedTrip ? pickedTrip.id : null,
             caption: '',
             isCover: false,
@@ -515,18 +632,30 @@ export default function ImportPage() {
         }
       }
       try {
-        await db.photos.bulkPut(rows);
+        // 사진 수에 비례한 상한(1장 4.25초 ~ 40장 15초) — IndexedDB가 응답하지 않아도 저장 단계가 영원히 멈추지 않는다
+        const writeTimeout = Math.min(DB_WRITE_TIMEOUT_MS, 4000 + rows.length * 250);
+        const saved = await withTimeout(
+          db.photos.bulkPut(rows).then(() => true),
+          writeTimeout,
+          false,
+        );
+        if (!saved) throw new Error('기기 저장소(IndexedDB)가 응답하지 않습니다');
         added += rows.length;
+        for (const r of rows) memoryHashes.add(r.hash);
       } catch (e) {
         failed += rows.length;
-        toast('저장 중 오류: ' + (e as Error).message, 'error');
+        toast('저장 중 오류: ' + (((e as Error).message) || '알 수 없는 오류'), 'error');
       }
       setProgress({ done: Math.min(total, i + chunk.length), total, label: `IndexedDB에 저장 중… ${Math.min(total, i + chunk.length)} / ${total}`, sub: '' });
       await new Promise((r) => setTimeout(r, 0));
     }
     if (pickedTrip && firstNewId && !pickedTrip.coverPhotoId) {
-      await db.photos.update(firstNewId, { isCover: true });
-      await db.trips.update(pickedTrip.id, { coverPhotoId: firstNewId, updatedAt: Date.now() });
+      try {
+        await withTimeout(db.photos.update(firstNewId, { isCover: true }).then(() => true), DB_UPDATE_TIMEOUT_MS, false);
+        await withTimeout(db.trips.update(pickedTrip.id, { coverPhotoId: firstNewId, updatedAt: Date.now() }).then(() => true), DB_UPDATE_TIMEOUT_MS, false);
+      } catch {
+        /* 대표사진 지정 실패는 가져오기 완료를 막지 않는다 */
+      }
     }
     setImportResult({ added, skippedDup: dupMode === 'skip' ? skippedDup : 0, failed });
     setPhase('done');
@@ -545,7 +674,7 @@ export default function ImportPage() {
           <h1 className="display">
             사진 가져오기 <em>photo engine</em>
           </h1>
-          <p className="page-sub">휴대폰 갤러리에서 사진을 여러 장 고르거나, 사진을 압축한 .zip 파일을 한 번에 선택하세요. ZIP은 브라우저 안에서 자동으로 풀리고, EXIF 촬영 날짜와 GPS 좌표를 읽어 위치·국가를 추정하며 중복 사진은 자동으로 걸러 냅니다.</p>
+          <p className="page-sub">휴대폰 갤러리에서 사진을 여러 장 고르거나, 사진을 압축한 .zip 파일을 한 번에 선택하세요. ZIP은 브라우저 안에서 자동으로 풀리고, EXIF 촬영 날짜와 GPS 좌표를 읽어 위치·국가를 추정하며 중복 사진은 자동으로 걸러 냅니다. GPS가 없는 사진은 지도 클릭·장소 검색으로 직접 위치를 지정할 수 있습니다.</p>
         </div>
       </div>
 
@@ -593,14 +722,13 @@ export default function ImportPage() {
               </button>
             </div>
             <div className="dz-hint" data-testid="unified-hint">
-              {'사진이나 .zip 파일을 한 번에 고르세요 (안드로이드에서 위치가 빠질 땐 .zip 압축 후 선택)'}
+              {'사진이나 .zip 파일을 한 번에 고르세요. 갤러리 선택 시 OS 보안으로 위치가 빠지면 내 파일 → DCIM 경로 또는 .zip으로 선택하세요'}
             </div>
           </div>
           <input
             ref={inputRef}
             type="file"
             multiple
-            accept="*/*"
             style={{ display: 'none' }}
             onChange={(e) => {
               handleFiles(e.target.files);
@@ -655,6 +783,7 @@ export default function ImportPage() {
               <div className="chip-row">
                 <span className="chip chip-sky">전체 {items.length}장</span>
                 <span className="chip chip-teal">EXIF 날짜 {counts.exif}장</span>
+                {counts.filename > 0 && <span className="chip chip-teal">파일명 날짜 {counts.filename}장</span>}
                 {counts.manual > 0 && <span className="chip chip-sky">수동 입력 {counts.manual}장</span>}
                 <span className="chip chip-emerald">위치 있음 {counts.gps}장</span>
                 <span className="chip chip-amber">EXIF 없음 {counts.noexif}장</span>
@@ -676,6 +805,16 @@ export default function ImportPage() {
             <div className="notice notice-danger" data-testid="quota-warning">
               <Icon name="alert" />
               <div>{quotaWarn}</div>
+            </div>
+          )}
+
+          {items.some((i) => !i.error && i.lat === null) && (
+            <div className="notice notice-info" data-testid="location-missing-notice">
+              <Icon name="alert" />
+              <div>
+                <b>EXIF 위치(GPS)가 없는 사진이 {items.filter((i) => !i.error && i.lat === null).length}장 있습니다.</b> 안드로이드·아이폰 갤러리 선택기는 개인정보 보호를 위해 위치를 지우고 넘길 수 있습니다.
+                사진 카드의 <b>수정</b>을 눌러 <b>지도를 클릭</b>하거나 <b>장소를 검색</b>해 위치를 직접 지정할 수 있고, 아래에서 <b>지도로 일괄 지정</b>도 됩니다.
+              </div>
             </div>
           )}
 
@@ -723,7 +862,17 @@ export default function ImportPage() {
                   </div>
                   <div className="field">
                     <label htmlFor="bulk-city">EXIF 없는 사진 일괄 도시</label>
-                    <input id="bulk-city" type="text" list="imp-city-dl" value={bulkCity} onChange={(e) => setBulkCity(e.target.value)} placeholder="예: 서울" />
+                    <input
+                      id="bulk-city"
+                      type="text"
+                      list="imp-city-dl"
+                      value={bulkCity}
+                      onChange={(e) => {
+                        setBulkCity(e.target.value);
+                        setBulkGeo(null);
+                      }}
+                      placeholder="예: 서울"
+                    />
                     <datalist id="imp-city-dl">
                       {CITIES.map((c) => (
                         <option key={c.country + c.name} value={c.name} />
@@ -736,6 +885,35 @@ export default function ImportPage() {
                     </button>
                   </div>
                 </div>
+                <div className="row wrap mt-8" style={{ width: '100%' }}>
+                  <button
+                    className="btn btn-soft btn-sm"
+                    type="button"
+                    onClick={() => setShowBulkMap((v) => !v)}
+                    data-testid="bulk-map-toggle"
+                  >
+                    📍 {showBulkMap ? '지도 닫기' : '지도 클릭·장소 검색으로 일괄 위치 지정'}
+                  </button>
+                  {bulkGeo && (
+                    <span className="chip chip-emerald" data-testid="bulk-geo-chip">
+                      📍 {bulkGeo.placeName || [bulkGeo.countryName, bulkGeo.city].filter(Boolean).join(' · ') || formatCoord(bulkGeo.lat, bulkGeo.lng)}
+                    </span>
+                  )}
+                </div>
+                {showBulkMap && (
+                  <div style={{ width: '100%' }}>
+                    <LocationPicker
+                      lat={bulkGeo?.lat ?? null}
+                      lng={bulkGeo?.lng ?? null}
+                      height={210}
+                      testId="bulk-location-picker"
+                      onChange={(loc) => {
+                        setBulkGeo((prev) => ({ ...loc, placeName: loc.placeName || prev?.placeName || null }));
+                        if (loc.city) setBulkCity(loc.city);
+                      }}
+                    />
+                  </div>
+                )}
               </div>
             )}
 
@@ -751,7 +929,7 @@ export default function ImportPage() {
             {(
               [
                 ['all', `전체 ${items.length}`],
-                ['exif', `날짜 있음 ${counts.exif + counts.manual}`],
+                ['exif', `날짜 있음 ${counts.exif + counts.filename + counts.manual}`],
                 ['noexif', `EXIF 없음 ${counts.noexif}`],
                 ['dup', `중복 ${counts.dup}`],
               ] as [FilterTab, string][]
@@ -777,15 +955,36 @@ export default function ImportPage() {
                         <span className="chip chip-coral">오류: {it.error}</span>
                       ) : (
                         <>
-                          <span className={`chip ${it.dateSource === 'exif' ? 'chip-teal' : it.dateSource === 'manual' ? 'chip-sky' : 'chip-amber'}`}>
-                            {it.dateSource === 'exif' ? '📅 ' + fmtDot(it.takenDate) : it.dateSource === 'manual' ? '📅 ' + fmtDot(it.takenDate) + ' (수동)' : '📅 날짜 없음'}
+                          <span
+                            className={`chip ${it.dateSource === 'exif' || it.dateSource === 'filename' ? 'chip-teal' : it.dateSource === 'manual' ? 'chip-sky' : 'chip-amber'}`}
+                            data-testid={it.dateSource === 'none' ? 'date-fallback-chip' : undefined}
+                          >
+                            {it.dateSource === 'exif'
+                              ? '📅 ' + fmtDot(it.takenDate)
+                              : it.dateSource === 'filename'
+                                ? '📅 ' + fmtDot(it.takenDate) + ' (파일명)'
+                                : it.dateSource === 'manual'
+                                  ? '📅 ' + fmtDot(it.takenDate) + ' (수동)'
+                                  : '📅 날짜 없음 · 파일 수정일 ' + fmtDot(toDateStr(it.file.lastModified || Date.now())) + ' 저장'}
                           </span>
                           {it.lat !== null ? (
-                            <span className="chip chip-emerald">
-                              📍 {it.countryName || ''} {it.city ? '· ' + it.city : ''}
+                            <span className="chip chip-emerald" data-testid="pending-location-chip" title={it.lng !== null ? formatCoord(it.lat, it.lng) : undefined}>
+                              📍 {locText(it)}
                             </span>
                           ) : (
-                            <span className="chip">📍 위치 없음</span>
+                            <>
+                              <span className="chip">📍 위치 없음</span>
+                              {it.gpsRedactedByOs && (
+                                <span className="chip chip-amber gps-redacted-badge" data-testid="gps-redacted-badge">
+                                  OS가 위치만 가림 · 내 파일→DCIM 또는 ZIP
+                                </span>
+                              )}
+                            </>
+                          )}
+                          {it.readError && (
+                            <span className="chip chip-coral" data-testid="read-error-chip">
+                              ⚠️ {it.readError}
+                            </span>
                           )}
                           {it.duplicateInDb && <span className="chip chip-coral">이미 저장됨 · 중복</span>}
                           {it.duplicateInBatch && <span className="chip chip-coral">선택 내 중복</span>}
@@ -804,6 +1003,12 @@ export default function ImportPage() {
                           setMCity(it.city || '');
                           setMLat(it.lat !== null ? String(it.lat) : '');
                           setMLng(it.lng !== null ? String(it.lng) : '');
+                          setMPlaceName(it.placeName || '');
+                          setMGeo(
+                            it.lat !== null && it.lng !== null
+                              ? { lat: it.lat, lng: it.lng, placeName: it.placeName ?? null, city: it.city, countryName: it.countryName, countryCode: it.countryCode, source: it.gpsSource === 'exif' ? 'offline' : 'offline' }
+                              : null,
+                          );
                         }}
                         data-testid="pending-edit"
                       >
@@ -896,6 +1101,22 @@ export default function ImportPage() {
             </>
           }
         >
+          <div className="field">
+            <label>📍 위치 지정 (지도 클릭 · 장소 검색)</label>
+            <LocationPicker
+              lat={mLat.trim() !== '' && isFinite(Number(mLat)) ? Number(mLat) : null}
+              lng={mLng.trim() !== '' && isFinite(Number(mLng)) ? Number(mLng) : null}
+              height={210}
+              testId="manual-location-picker"
+              onChange={(loc) => {
+                setMLat(String(Number(loc.lat.toFixed(6))));
+                setMLng(String(Number(loc.lng.toFixed(6))));
+                if (loc.city) setMCity(loc.city);
+                if (loc.placeName) setMPlaceName(loc.placeName);
+                setMGeo((prev) => ({ ...loc, placeName: loc.placeName || prev?.placeName || null }));
+              }}
+            />
+          </div>
           <div className="form-grid">
             <div className="field">
               <label htmlFor="m-date">촬영 날짜</label>
@@ -919,7 +1140,7 @@ export default function ImportPage() {
               <input id="m-lng" type="number" step="0.0001" value={mLng} onChange={(e) => setMLng(e.target.value)} />
             </div>
           </div>
-          <div className="small muted mt-16">도시를 입력하면 위도·경도가 자동으로 채워지고 국가·도시가 추정됩니다. 날짜를 비우면 가져올 때 파일 수정 날짜가 사용됩니다.</div>
+          <div className="small muted mt-16">지도를 클릭하거나 장소를 검색하면 위도·경도·지명이 채워집니다. 도시만 입력해도 내장 도시 목록의 좌표로 채워지고, 날짜를 비우면 가져올 때 파일 수정 날짜가 사용됩니다.</div>
         </Modal>
       )}
     </div>

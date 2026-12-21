@@ -1,4 +1,4 @@
-export type DateSource = 'exif' | 'file' | 'manual';
+export type DateSource = 'exif' | 'filename' | 'file' | 'manual';
 export type GpsSource = 'exif' | 'manual' | 'none';
 
 export interface Photo {
@@ -25,6 +25,8 @@ export interface Photo {
   countryCode: string | null; // ISO alpha-2
   countryName: string | null; // Korean name
   city: string | null;
+  /** 역지오코딩/검색으로 보강한 상세 지명 (예: 경기도 용인시 수지구 동천동). 기존 데이터에는 없을 수 있음 */
+  placeName?: string | null;
   tripId: string | null;
   caption: string;
   isCover: boolean;
@@ -193,7 +195,13 @@ export interface PendingPhoto {
   countryCode: string | null;
   countryName: string | null;
   city: string | null;
+  /** 역지오코딩으로 보강한 상세 지명 */
+  placeName?: string | null;
   camera: string | null;
+  /** GPSLatitude 태그는 있는데 OS가 0/0으로 값만 가린 사진 */
+  gpsRedactedByOs?: boolean;
+  /** 0바이트·읽기 시간 초과로 원본 File을 읽지 못한 경우의 짧은 진단 문구 */
+  readError?: string | null;
   duplicateInBatch: boolean;
   duplicateInDb: boolean;
   error?: string;

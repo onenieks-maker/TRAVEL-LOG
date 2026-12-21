@@ -5,6 +5,7 @@ import { fmtDot } from '../lib/format';
 import { colorFor } from '../lib/palette';
 import { BlobImage } from './BlobImage';
 import { renderToStaticMarkup } from 'react-dom/server';
+import { addOfflineLandLayer, addOnlineTiles } from '../lib/mapBase';
 
 /** Offline graticule tile layer — no tile server requests. */
 function createGraticuleLayer(): L.GridLayer {
@@ -89,10 +90,13 @@ export default function TripMap({
       minZoom: 2,
       maxZoom: 17,
       scrollWheelZoom: false,
-      attributionControl: false,
+      attributionControl: true,
       zoomControl: true,
     });
+    // 1) 오프라인 국가 윤곽(번들 world-atlas) → 2) 격자 → 3) 온라인 타일(실패 시 자동 제거)
+    addOfflineLandLayer(map);
     createGraticuleLayer().addTo(map);
+    addOnlineTiles(map);
     mapRef.current = map;
     layerRef.current = L.layerGroup().addTo(map);
     return () => {
