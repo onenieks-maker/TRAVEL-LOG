@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import { Link, useNavigate, useParams } from 'react-router-dom';
+import { Link, useLocation, useNavigate, useParams } from 'react-router-dom';
 import { useArchive, useTrip } from '../db/hooks';
 import { db, uid } from '../db/db';
 import type { ItineraryType, Place, TripNote } from '../types';
@@ -34,6 +34,7 @@ const TABS: { id: Tab; label: string; icon: string }[] = [
 export default function TripDetailPage() {
   const { id } = useParams();
   const navigate = useNavigate();
+  const location = useLocation();
   const toast = useToast();
   const trip = useTrip(id);
   const { trips, photos: allPhotos, itinerary: allItin, expenses: allExp, notes: allNotes, places: allPlaces, stories } = useArchive();
@@ -291,9 +292,18 @@ export default function TripDetailPage() {
   return (
     <div className="page">
       <div className="row wrap" style={{ marginBottom: 14 }}>
-        <Link to="/trips" className="btn btn-white btn-sm">
+        <button
+          type="button"
+          className="btn btn-white btn-sm"
+          data-testid="trip-back"
+          onClick={() => {
+            /* [뒤로가기 통일] 상부 왼쪽 ← 버튼: 직전 화면이 있으면 history.back, 없으면 앨범 목록으로 */
+            if (location.key !== 'default') navigate(-1);
+            else navigate('/trips');
+          }}
+        >
           <Icon name="arrowLeft" /> 앨범 목록
-        </Link>
+        </button>
         <span className="muted small" style={{ marginLeft: 'auto' }}>
           {trip.source === 'discovery' ? 'AUTO DISCOVERY로 생성된 앨범' : '내가 만든 앨범'} · {fmtDot(trip.startDate)} ~ {fmtDot(trip.endDate)}
         </span>

@@ -1,5 +1,6 @@
 import { createContext, useCallback, useContext, useMemo, useRef, useState, type ReactNode } from 'react';
 import { Icon } from './Icon';
+import { useBackLayer } from '../lib/backLayer';
 
 // ---------------- Toast ----------------
 
@@ -60,6 +61,7 @@ export function Modal({
   testId?: string;
   hideClose?: boolean;
 }) {
+  useBackLayer(true, onClose);
   return (
     <div
       className="modal-overlay"

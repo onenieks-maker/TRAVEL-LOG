@@ -1,6 +1,7 @@
 import { useEffect, useState, type ReactNode } from 'react';
 import { NavLink, Outlet, useLocation, useNavigate } from 'react-router-dom';
 import { Icon } from './Icon';
+import { useBackLayer } from '../lib/backLayer';
 
 interface NavItem {
   to: string;
@@ -74,8 +75,16 @@ function NavList({ onNav }: { onNav?: () => void }) {
 
 export default function Layout() {
   const [drawer, setDrawer] = useState(false);
+  useBackLayer(drawer, () => setDrawer(false));
   const navigate = useNavigate();
   const location = useLocation();
+
+  /* [뒤로가기 통일] 상부 왼쪽 브랜드 버튼: 하위 화면에서는 직전 화면으로 뒤로(history.back),
+     홈(루트)이거나 직전 앱 화면이 없을 때만 홈으로 이동. */
+  const goBackOrHome = () => {
+    if (location.pathname !== '/' && location.key !== 'default') navigate(-1);
+    else navigate('/');
+  };
 
   useEffect(() => {
     window.scrollTo(0, 0);
@@ -99,7 +108,7 @@ export default function Layout() {
   return (
     <div className="app-shell">
       <aside className="sidebar" aria-label="주요 메뉴">
-        <BrandBlock onClick={() => navigate('/')} />
+        <BrandBlock onClick={goBackOrHome} />
         <nav className="side-nav">
           <NavList />
         </nav>
@@ -111,7 +120,7 @@ export default function Layout() {
 
       <div className="main">
         <header className="topbar">
-          <BrandBlock onClick={() => navigate('/')} />
+          <BrandBlock onClick={goBackOrHome} />
           <button className="icon-btn" aria-label="메뉴 열기" onClick={() => setDrawer(true)} data-testid="menu-open">
             <Icon name="menu" />
           </button>

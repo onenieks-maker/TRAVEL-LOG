@@ -3,6 +3,7 @@ import type { Photo, Trip } from '../types';
 import { db } from '../db/db';
 import { BlobImage } from './BlobImage';
 import { Icon } from './Icon';
+import { useBackLayer } from '../lib/backLayer';
 import { useToast } from './ui';
 import PhotoDeleteDialog from './PhotoDeleteDialog';
 import { estimatePlace, flagEmoji, findCityByName, koreanCountryName } from '../lib/geo';
@@ -24,6 +25,7 @@ export default function PhotoLightbox({
   trips: Trip[];
   onClose: () => void;
 }) {
+  useBackLayer(true, onClose);
   const photo = photos[index];
   const toast = useToast();
   const [caption, setCaption] = useState('');
